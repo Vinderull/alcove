@@ -434,6 +434,7 @@ forward_env = ["OPENROUTER_API_KEY"]
 cargo fmt --check
 cargo test --quiet
 cargo clippy --all-targets -- -D warnings
+cargo audit
 ```
 
 A `.devcontainer/` configuration is included for editing, building, and running
@@ -443,7 +444,8 @@ run on the host outside the container.
 
 CI runs the same checks through `.github/workflows/ci.yml` using
 `devcontainers/ci` and the recipes in `Justfile` (`just ci-test`, `just ci-lint`,
-`just ci-musl`, or `just ci`).
+`just ci-musl`, `just ci-audit`, or `just ci`). The `ci-audit` recipe runs
+`cargo audit` against `Cargo.lock`; the devcontainer pins `cargo-audit`.
 
 ### Host smoke test
 

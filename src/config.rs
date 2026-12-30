@@ -457,7 +457,7 @@ fn default_guest_user(paths: &Paths) -> Result<String> {
 }
 
 fn host_uid() -> u32 {
-    unsafe { libc::getuid() }
+    rustix::process::getuid().as_raw()
 }
 
 fn validate_profile_name(name: &str) -> Result<()> {

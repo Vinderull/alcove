@@ -37,7 +37,7 @@ impl Paths {
         };
         let runtime_dir = match env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir),
-            None => PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })),
+            None => PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw())),
         };
         let systemd_user_dir = xdg_dir(&home, "XDG_CONFIG_HOME", ".config").join("systemd/user");
 

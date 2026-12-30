@@ -6,3 +6,6 @@ RUN export DEBIAN_FRONTEND=noninteractive \
   && apt-get install -y --no-install-recommends just \
   && rm -rf /var/lib/apt/lists/* \
   && rustup target add x86_64-unknown-linux-musl
+
+# `cargo audit` backs the ci-audit recipe; pin it like the other tool pins.
+RUN cargo install --locked cargo-audit --version 0.22.2
