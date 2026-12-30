@@ -8,9 +8,6 @@ pub fn shell_quote(value: &str) -> String {
 
 /// A harness recipe describes how to install, locate, and verify one agent CLI.
 pub struct HarnessRecipe {
-    pub binary: &'static str,
-    pub default_version: &'static str,
-    pub extra_packages: &'static [&'static str],
     pub check_script: &'static str,
     pub install_script: fn(&ResolvedProfile) -> String,
 }
@@ -19,17 +16,11 @@ const OMP_CHECK: &str = "test -x \"$HOME/.local/bin/omp\"; command -v omp >/dev/
 const HAX_CHECK: &str = "test -x \"$HOME/.local/bin/hax\"; command -v hax >/dev/null 2>&1";
 
 const OMP_RECIPE: HarnessRecipe = HarnessRecipe {
-    binary: "omp",
-    default_version: Harness::Omp.default_version(),
-    extra_packages: &[],
     check_script: OMP_CHECK,
     install_script: omp_install_script,
 };
 
 const HAX_RECIPE: HarnessRecipe = HarnessRecipe {
-    binary: "hax",
-    default_version: Harness::Hax.default_version(),
-    extra_packages: &["fzf"],
     check_script: HAX_CHECK,
     install_script: hax_install_script,
 };
@@ -48,14 +39,6 @@ pub fn install_script(profile: &ResolvedProfile) -> String {
 
 pub fn check_script(harness: Harness) -> &'static str {
     recipe(harness).check_script
-}
-
-pub fn extra_packages(harness: Harness) -> String {
-    recipe(harness).extra_packages.join(" ")
-}
-
-pub fn binary_name(harness: Harness) -> &'static str {
-    recipe(harness).binary
 }
 
 fn omp_install_script(profile: &ResolvedProfile) -> String {
@@ -167,7 +150,6 @@ mod tests {
         assert!(script.contains("sha256sum -c"));
         assert!(script.contains("install -m 0755 -o \"$guest_user\" -g \"$guest_group\" \"$tmp/hax\" \"$guest_home/.local/bin/hax\""));
         assert_eq!(resolved.harness_version, "1.2.3");
-        assert!(extra_packages(Harness::Hax).contains("fzf"));
         assert!(check_script(Harness::Hax).contains("hax"));
     }
 }

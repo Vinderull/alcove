@@ -62,29 +62,52 @@ pub fn build(profile: &ResolvedProfile, paths: &Paths) -> Result<()> {
         image::ensure_overlay_backed(&build, &build.base_image_path)?;
         cloudinit::ensure_template_seed(&build)?;
 
-        let mut running = vm::start_template_vm(&build)?;
-        provision::wait_template_console(&build, BUILD_TIMEOUT)?;
-        running.powerdown()?;
-
-        let parent = profile.template_path.parent().with_context(|| {
-            format!(
-                "template path has no parent: {}",
-                profile.template_path.display()
-            )
-        })?;
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        fs::set_permissions(&build.disk_path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("setting mode on {}", build.disk_path.display()))?;
-        fs::rename(&build.disk_path, &profile.template_path)
-            .with_context(|| format!("installing template {}", profile.template_path.display()))?;
-        sync_parent_dir(&profile.template_path)?;
-        Ok(())
+        let running = vm::start_template_vm(&build)?;
+        finish_template(profile, &build, running)
     })();
 
     let _ = cleanup_dir(&root);
     let _ = cleanup_dir(&runtime_dir);
     result?;
     println!("Template built: {}", profile.template_path.display());
+    Ok(())
+}
+
+trait BuildVm {
+    fn wait_for_seal(&mut self, profile: &ResolvedProfile) -> Result<()>;
+    fn powerdown(&mut self) -> Result<()>;
+}
+
+impl BuildVm for vm::TemplateVm {
+    fn wait_for_seal(&mut self, profile: &ResolvedProfile) -> Result<()> {
+        provision::wait_template_console(profile, BUILD_TIMEOUT)
+    }
+
+    fn powerdown(&mut self) -> Result<()> {
+        vm::TemplateVm::powerdown(self)
+    }
+}
+
+fn finish_template<V: BuildVm>(
+    profile: &ResolvedProfile,
+    build: &ResolvedProfile,
+    mut running: V,
+) -> Result<()> {
+    running.wait_for_seal(build)?;
+    running.powerdown()?;
+
+    let parent = profile.template_path.parent().with_context(|| {
+        format!(
+            "template path has no parent: {}",
+            profile.template_path.display()
+        )
+    })?;
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    fs::set_permissions(&build.disk_path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting mode on {}", build.disk_path.display()))?;
+    fs::rename(&build.disk_path, &profile.template_path)
+        .with_context(|| format!("installing template {}", profile.template_path.display()))?;
+    sync_parent_dir(&profile.template_path)?;
     Ok(())
 }
 
@@ -233,5 +256,96 @@ fn cleanup_dir(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn template_key_rejects_non_hex_and_uppercase_values() {
+        assert!(TemplateKey::parse("0123456789abcdef01234567").is_ok());
+        assert!(TemplateKey::parse("0123456789ABCDEF01234567").is_err());
+        assert!(TemplateKey::parse("../template").is_err());
+        assert!(TemplateKey::parse("short").is_err());
+    }
+
+    fn test_profile(dir: &TempDir) -> ResolvedProfile {
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "private").unwrap();
+        fs::write(home.join(".ssh/id_ed25519.pub"), "public").unwrap();
+        let paths = Paths {
+            home: home.clone(),
+            config_dir: home.join(".config/alcove"),
+            data_dir: home.join(".local/share/alcove"),
+            runtime_dir: home.join(".run"),
+            systemd_user_dir: home.join(".config/systemd/user"),
+        };
+        let config = Config::parse(
+            "[profiles.dev]\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\n",
+        )
+        .unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        ResolvedProfile::new(name, profile, &paths).unwrap()
+    }
+
+    struct FakeVm {
+        fail_wait: bool,
+        powered: bool,
+    }
+
+    impl BuildVm for FakeVm {
+        fn wait_for_seal(&mut self, _profile: &ResolvedProfile) -> Result<()> {
+            if self.fail_wait {
+                bail!("fake seal failure");
+            }
+            Ok(())
+        }
+
+        fn powerdown(&mut self) -> Result<()> {
+            self.powered = true;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn finish_template_installs_after_seal() {
+        let dir = TempDir::new().unwrap();
+        let profile = test_profile(&dir);
+        let mut build = profile.clone();
+        build.disk_path = dir.path().join("disk.qcow2");
+        fs::write(&build.disk_path, b"template").unwrap();
+        let vm = FakeVm {
+            fail_wait: false,
+            powered: false,
+        };
+        finish_template(&profile, &build, vm).unwrap();
+        assert_eq!(fs::read(&profile.template_path).unwrap(), b"template");
+        assert!(!build.disk_path.exists());
+    }
+
+    #[test]
+    fn finish_template_does_not_install_after_failed_seal() {
+        let dir = TempDir::new().unwrap();
+        let profile = test_profile(&dir);
+        let mut build = profile.clone();
+        build.disk_path = dir.path().join("disk.qcow2");
+        fs::write(&build.disk_path, b"incomplete").unwrap();
+        assert!(
+            finish_template(
+                &profile,
+                &build,
+                FakeVm {
+                    fail_wait: true,
+                    powered: false,
+                }
+            )
+            .is_err()
+        );
+        assert!(!profile.template_path.exists());
+        assert!(build.disk_path.exists());
     }
 }

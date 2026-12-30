@@ -74,12 +74,14 @@ pub fn ensure_base_image(profile: &ResolvedProfile) -> Result<()> {
     result
 }
 
+fn uses_template(template_exists: bool, disk_gib: u32) -> bool {
+    template_exists && disk_gib >= crate::config::TEMPLATE_DISK_GIB
+}
+
 /// Create a per-profile qcow2 overlay backed by the shared base image, or by
 /// the profile's local template when one has been built.
 pub fn ensure_overlay(profile: &ResolvedProfile) -> Result<()> {
-    let backing = if profile.template_path.is_file()
-        && profile.disk_gib >= crate::config::TEMPLATE_DISK_GIB
-    {
+    let backing = if uses_template(profile.template_path.is_file(), profile.disk_gib) {
         &profile.template_path
     } else {
         &profile.base_image_path
@@ -207,5 +209,28 @@ mod tests {
         write_private(&path, b"secret").unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn template_requires_minimum_disk_size() {
+        assert!(uses_template(true, crate::config::TEMPLATE_DISK_GIB));
+        assert!(!uses_template(true, crate::config::TEMPLATE_DISK_GIB - 1));
+        assert!(!uses_template(false, crate::config::TEMPLATE_DISK_GIB));
+    }
+
+    #[test]
+    fn reads_backing_file_from_qemu_img_json() {
+        let dir = TempDir::new().unwrap();
+        let fake = dir.path().join("qemu-img");
+        fs::write(
+            &fake,
+            "#!/bin/sh\nprintf '{\"backing-filename\":\"/images/template.qcow2\"}\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let disk = dir.path().join("disk.qcow2");
+        fs::write(&disk, b"placeholder").unwrap();
+        let backing = backing_file(&disk, fake.to_str().unwrap()).unwrap();
+        assert_eq!(backing, Some(PathBuf::from("/images/template.qcow2")));
     }
 }

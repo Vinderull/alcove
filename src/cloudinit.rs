@@ -412,6 +412,47 @@ mod tests {
     }
 
     #[test]
+    fn generated_cloud_init_is_valid_yaml() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "private").unwrap();
+        fs::write(home.join(".ssh/id_ed25519.pub"), "public").unwrap();
+        let paths = crate::paths::Paths {
+            home: home.clone(),
+            config_dir: home.join(".config/alcove"),
+            data_dir: home.join(".local/share/alcove"),
+            runtime_dir: home.join(".run"),
+            systemd_user_dir: home.join(".config/systemd/user"),
+        };
+        let config = crate::config::Config::parse(
+            "[profiles.dev]\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\n",
+        )
+        .unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+
+        let user_data = render_user_data(&resolved).unwrap();
+        let keys = top_level_yaml_keys(&user_data);
+        assert!(keys.contains(&"write_files"));
+        assert!(keys.contains(&"runcmd"));
+        assert!(keys.contains(&"users"));
+
+        let template_data = render_template_build_user_data(&resolved).unwrap();
+        let template_keys = top_level_yaml_keys(&template_data);
+        assert!(!template_keys.contains(&"users"));
+        assert!(template_keys.contains(&"runcmd"));
+    }
+
+    fn top_level_yaml_keys(document: &str) -> Vec<&str> {
+        document
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#'))
+            .filter_map(|line| line.strip_suffix(':'))
+            .collect()
+    }
+
+    #[test]
     fn bump_revision_changes_instance_id() {
         let dir = tempfile::TempDir::new().unwrap();
         let home = dir.path().join("home");
@@ -436,5 +477,43 @@ mod tests {
         bump_revision(&resolved).unwrap();
         let second = render_meta_data(&resolved, &user_data, &read_revision(&resolved).unwrap());
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn seed_iso_contains_rendered_user_data() {
+        if Command::new("xorriso").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "private").unwrap();
+        fs::write(home.join(".ssh/id_ed25519.pub"), "public").unwrap();
+        let paths = crate::paths::Paths {
+            home: home.clone(),
+            config_dir: home.join(".config/alcove"),
+            data_dir: home.join(".local/share/alcove"),
+            runtime_dir: home.join(".run"),
+            systemd_user_dir: home.join(".config/systemd/user"),
+        };
+        let config = crate::config::Config::parse(
+            "[profiles.dev]\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\n",
+        )
+        .unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        ensure_seed(&resolved).unwrap();
+        let extracted = dir.path().join("extracted");
+        fs::create_dir(&extracted).unwrap();
+        let status = Command::new("xorriso")
+            .args(["-osirrox", "on", "-indev"])
+            .arg(&resolved.seed_iso_path)
+            .args(["-extract", "/user-data"])
+            .arg(extracted.join("user-data"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let content = fs::read_to_string(extracted.join("user-data")).unwrap();
+        assert_eq!(content, render_user_data(&resolved).unwrap());
     }
 }

@@ -12,13 +12,6 @@ pub enum Harness {
 }
 
 impl Harness {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Omp => "omp",
-            Self::Hax => "hax",
-        }
-    }
-
     pub const fn default_version(self) -> &'static str {
         match self {
             Self::Omp => DEFAULT_OMP_VERSION,
