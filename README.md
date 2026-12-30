@@ -66,9 +66,11 @@ Host prerequisites:
 - `qemu-img`
 - `virtiofsd` (default `/usr/libexec/virtiofsd`)
 - `xorriso`
+- `passt` (rootless network helper)
 - `curl`
-- OpenSSH client
-- a systemd user session
+- OpenSSH client (`ssh`)
+- a systemd user session (`systemctl`, `journalctl`)
+- `tail` (coreutils)
 - an SSH key in `~/.ssh` (`id_ed25519`, `id_ecdsa`, or `id_rsa`)
 
 Landlock is applied on a best-effort basis. If Landlock is unavailable or setup
@@ -246,9 +248,11 @@ ssh omp-vm
   or VM state. Anything running in the guest can read forwarded variables, so
   only forward credentials intended for the guest workload.
 - **Trusted inputs:** profile config, provisioning recipes, and the configured
-  base-image URL/SHA-256 are trusted host input. Harness binaries are downloaded
-  from their pinned GitHub releases and verified against upstream checksum files
-  (`SHA256SUMS.txt` for OMP, `SHA256SUMS` for hax).
+  base-image URL/SHA-256 are trusted host input. Host tools (`qemu`, `virtiofsd`,
+  `passt`, `xorriso`, `ssh`, `curl`, `systemd`, coreutils) are trusted host
+  executables and should be kept updated by the host package manager. Harness
+  binaries are downloaded from their pinned GitHub releases and verified against
+  upstream checksum files (`SHA256SUMS.txt` for OMP, `SHA256SUMS` for hax).
 - **Landlock kernel support:** fully enforced filesystem and network rules
   require a kernel supporting Landlock ABI V10; older kernels receive a warning
   and partial or no enforcement.
