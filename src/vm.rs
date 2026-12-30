@@ -4,7 +4,7 @@ use crate::image::{ensure_base_image, ensure_overlay};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -86,6 +86,22 @@ fn is_executable(path: &Path) -> bool {
     fs::metadata(path)
         .map(|m| m.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+/// Create or truncate a log file with mode 0600 from the start, tightening
+/// pre-existing wider files. The 0700 parent directory already blocks other
+/// users; this keeps the logs private even if that directory changes.
+fn create_private_log(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("truncating {}", path.display()))?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting mode on {}", path.display()))?;
+    Ok(file)
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
@@ -270,13 +286,11 @@ pub fn run(profile: &ResolvedProfile) -> Result<()> {
     let landlock_active = crate::landlock::apply(profile);
     prepare_files(profile)?;
 
-    let _ = File::create(&profile.console_log_path)
-        .with_context(|| format!("truncating {}", profile.console_log_path.display()))?;
+    let _ = create_private_log(&profile.console_log_path)?;
     // Seed mode exposes no host filesystem to the guest: skip virtiofsd
     // entirely; `alcove up` snapshots the workspace over SSH instead.
     let _vfs_guard = if profile.workspace_mode == WorkspaceMode::Shared {
-        let vfs_log = File::create(&profile.virtiofsd_log_path)
-            .with_context(|| format!("truncating {}", profile.virtiofsd_log_path.display()))?;
+        let vfs_log = create_private_log(&profile.virtiofsd_log_path)?;
         let vfs_err = vfs_log.try_clone().context("cloning virtiofsd log")?;
 
         tracing::info!(
@@ -501,6 +515,23 @@ mod tests {
         fs::write(&fake, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
         require_binary(&fake.display().to_string()).unwrap();
+    }
+
+    #[test]
+    fn create_private_log_creates_and_tightens_to_0600() {
+        let dir = TempDir::new().unwrap();
+        let fresh = dir.path().join("console.log");
+        drop(create_private_log(&fresh).unwrap());
+        let mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let existing = dir.path().join("existing.log");
+        fs::write(&existing, "old").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        drop(create_private_log(&existing).unwrap());
+        let meta = fs::metadata(&existing).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(meta.len(), 0);
     }
 
     #[test]
