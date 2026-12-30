@@ -15,6 +15,10 @@ ci-musl:
     cargo build --release --locked --target x86_64-unknown-linux-musl
     target/x86_64-unknown-linux-musl/release/alcove --version
 
+# Host-only VM smoke test; requires KVM, systemd user session, and a profile.
+smoke profile:
+    ./scripts/smoke-test.sh {{quote(profile)}}
+
 # Build the static release binary under a stable upload filename.
 build-release:
     cargo build --release --locked --target x86_64-unknown-linux-musl
