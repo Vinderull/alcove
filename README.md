@@ -181,8 +181,9 @@ ssh omp-vm
 
 ## VM layout
 
-- **QEMU:** direct KVM launch, user-mode networking with loopback SSH forwarding
-  (`127.0.0.1:<ssh_port>`), virtiofs workspace share, QMP Unix socket at
+- **QEMU:** direct KVM launch with a passt user-mode network backend
+  (`map-host-loopback=none`), loopback SSH forwarding (`127.0.0.1:<ssh_port>`),
+  virtiofs workspace share, QMP Unix socket at
   `$XDG_RUNTIME_DIR/alcove-<profile>/qmp.sock`.
 - **systemd:** generated user template `~/.config/systemd/user/alcove@.service`
   runs `alcove run --profile %i` with `PrivateTmp`, `NoNewPrivileges`,
@@ -221,15 +222,21 @@ ssh omp-vm
   tree at ABI V10. If Landlock is unavailable or fails setup, `alcove` warns and
   continues without it. When active, virtiofsd uses `--sandbox=none`; otherwise
   it falls back to its namespace sandbox. Network port rules are enabled by
-  default: TCP connect is limited to `22, 53, 80, 443`, TCP bind only to the
-  profile's SSH port, UDP connect/send to `53, 123`, and UDP ephemeral binds are
-  allowed for QEMU DNS. Landlock scopes also prevent the confined process tree
-  from signaling host processes outside its domain or connecting to abstract
-  UNIX sockets outside it. Set `landlock_network = false` to disable network
-  restrictions, or override `allowed_tcp_ports` / `allowed_udp_ports`.
-- **Network:** QEMU user-mode networking provides loopback SSH forwarding
-  (`127.0.0.1:<ssh_port>`) and guest outbound network access. There is no guest
-  inbound listener other than the forwarded SSH port.
+  default for QEMU/virtiofsd direct sockets: TCP connect is limited to
+  `22, 53, 80, 443`, TCP bind only to the profile's SSH port, UDP connect/send
+  to `53, 123`, and UDP ephemeral binds are allowed. Guest egress is handled by
+  the separate passt helper outside the Landlock domain. Landlock scopes also
+  prevent the confined process tree from signaling host processes outside its
+  domain or connecting to abstract UNIX sockets outside it. Set
+  `landlock_network = false` to disable network restrictions, or override
+  `allowed_tcp_ports` / `allowed_udp_ports`.
+- **Network:** a rootless passt helper provides guest outbound access and
+  loopback SSH forwarding (`127.0.0.1:<ssh_port>`). Guest gateway/loopback
+  mapping is disabled (`map-host-loopback=none`), so host-loopback services are
+  not reachable through the VM network; there is no guest inbound listener
+  other than the forwarded SSH port. passt runs with its own privilege drop and
+  seccomp policy outside the QEMU Landlock domain; QEMU connects to it over a
+  runtime Unix socket.
 - **Secrets:** `forward_env` defaults to `OPENROUTER_API_KEY`. Variables are
   forwarded over SSH only when present in the host environment at connection
   time and accepted by the guest's `sshd`; they are not written to profile config

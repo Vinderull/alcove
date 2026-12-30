@@ -25,7 +25,7 @@ fi
 alcove_bin="${ALCOVE_BIN:-alcove}"
 command -v "$alcove_bin" >/dev/null 2>&1 || die "alcove binary not found: $alcove_bin"
 
-for binary in qemu-system-x86_64 qemu-img xorriso curl ssh systemctl; do
+for binary in qemu-system-x86_64 qemu-img xorriso passt curl ssh systemctl; do
     command -v "$binary" >/dev/null 2>&1 || die "missing host prerequisite: $binary"
 done
 [[ -x /usr/libexec/virtiofsd ]] || die "missing host prerequisite: /usr/libexec/virtiofsd"
