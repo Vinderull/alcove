@@ -1,7 +1,7 @@
 # Getting Started with Alcove
 
 This guide walks through setting up a host, creating a profile, booting the VM,
-connecting to it, and using OMP and devcontainers.
+connecting to it, and using OMP or hax and devcontainers.
 
 ## 1. Check host prerequisites
 
@@ -85,9 +85,14 @@ Key fields:
 | Field | Meaning |
 | --- | --- |
 | `workspace` | Host directory shared read/write with the guest. Must exist. |
+| `harness` | `omp` (default) or `hax`. |
+| `harness_version` | Optional pinned harness version; defaults to the recipe's pin (`19.9.0` for OMP, `0.8.0` for hax). Legacy `omp_version`/`hax_version` keys are accepted as aliases. |
 | `ssh_alias` | Optional `~/.ssh/config` host alias. Defaults to `alcove-<profile>`. |
 | `ssh_port` | Loopback port forwarded to guest SSH. Defaults to `2222`. |
 | `cpus`, `ram_mb`, `disk_gib` | QEMU resources and overlay disk size. |
+| `landlock_network` | Default-on Landlock network port restrictions; set `false` to disable. |
+| `allowed_tcp_ports` | TCP destination ports QEMU may connect to. Defaults to `[22, 53, 80, 443]`. |
+| `allowed_udp_ports` | UDP destination ports QEMU may connect/send to (ABI V10). Defaults to `[53, 123]`. |
 | `guest_user` | Optional guest login name. Defaults to the host username. |
 | `guest_uid` | Optional guest UID. Defaults to the host UID. |
 | `guest_workspace` | Optional guest mount path. Defaults to `/home/<guest_user>/<workspace basename>`. |
@@ -114,14 +119,15 @@ On the first run Alcove:
 3. Creates the qcow2 overlay and cloud-init NoCloud seed in
    `~/.local/share/alcove/profiles/<profile>/`.
 4. Starts `alcove@<profile>.service`, waits for SSH, and waits for cloud-init.
-5. Auto-provisions the guest if `/usr/local/bin/omp`, `devcontainer`, or
+5. Auto-provisions the guest if the configured harness, `devcontainer`, or
    `podman` is missing.
 
 Provisioning installs:
 
 - rootless Podman and subuid/subgid mappings
 - the devcontainer CLI
-- OMP from a pinned GitHub release with SHA-256 verification
+- the configured harness (OMP or hax) from a pinned GitHub release with
+  checksum verification
 - sshd `AcceptEnv` entries for configured forwarded environment variables
 - the virtiofs workspace mount fallback
 - `/usr/local/bin/with-dev`
@@ -134,7 +140,7 @@ Additional profiles can be selected with `-p/--profile`:
 alcove -p other-profile up
 ```
 
-## 6. Connect and use OMP
+## 6. Connect and use a harness
 
 Open an interactive shell in the guest:
 
@@ -150,9 +156,15 @@ alcove ssh -- omp --version
 
 OMP is installed in the guest at `~/.local/bin/omp`, owned by the guest user,
 so its built-in `omp update` can replace the binary. `alcove provision`/`update`
-reinstalls the profile's pinned `omp_version` and overwrites a self-updated
+reinstalls the profile's pinned `harness_version` and overwrites a self-updated
 binary; use `alcove update` when you want the pinned version, or `omp update`
 inside the guest when you want OMP's latest release.
+
+hax is installed at `~/.local/bin/hax` from its static Linux release archive.
+Its config lives in `~/.config/hax/config.json` and state/auth/sessions in
+`~/.local/state/hax/` inside the guest. Run `hax`, `hax -p "..."`, or
+`alcove ssh -- hax -p "..."`; provider credentials such as
+`OPENROUTER_API_KEY` are forwarded through `forward_env`.
 
 To forward an OpenRouter key from the host, set it before running SSH:
 
@@ -217,7 +229,7 @@ alcove restart         # down + up
 alcove logs            # recent unit journal and guest console
 alcove logs -f         # follow the guest console
 alcove console         # show serial console tail
-alcove provision       # install/update Podman, devcontainer CLI, OMP
+alcove provision       # install/update Podman, devcontainer CLI, configured harness
 alcove update          # alias for provision
 alcove enable          # start the profile at user login
 alcove disable         # disable login auto-start
@@ -295,3 +307,7 @@ Common issues:
   `alcove provision`.
 - **Landlock warning** - the VM continues without Landlock or with partial
   enforcement; this is intentional best-effort hardening.
+- **Network connections fail on a custom port** - Landlock network rules are
+  enabled by default and allow TCP connect on `22, 53, 80, 443` and UDP on
+  `53, 123`. Add the required port to `allowed_tcp_ports` or
+  `allowed_udp_ports`, or set `landlock_network = false`.

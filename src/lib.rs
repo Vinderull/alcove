@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod harness;
 pub mod image;
 pub mod landlock;
 pub mod paths;

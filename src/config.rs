@@ -1,3 +1,4 @@
+use crate::harness::Harness;
 use crate::paths::{
     Paths, expand_user_path, validate_guest_path, validate_state_dir, validate_workspace,
 };
@@ -12,8 +13,9 @@ pub const DEFAULT_BASE_IMAGE_NAME: &str = "Fedora-Cloud-Base-Generic-45-1.4.x86_
 pub const DEFAULT_BASE_IMAGE_SHA256: &str =
     "50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0";
 pub const DEFAULT_VIRTIOFS_TAG: &str = "projects";
-pub const DEFAULT_OMP_VERSION: &str = "19.9.0";
 pub const DEFAULT_DEVCONTAINER_VERSION: &str = "0.93.0";
+pub const DEFAULT_ALLOWED_TCP_PORTS: &[u16] = &[22, 53, 80, 443];
+pub const DEFAULT_ALLOWED_UDP_PORTS: &[u16] = &[53, 123];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -30,13 +32,17 @@ pub struct Profile {
     pub base_image_url: String,
     pub base_image_name: String,
     pub base_image_sha256: String,
-    pub harness: String,
-    pub omp_version: String,
+    pub harness: Harness,
+    #[serde(alias = "omp_version", alias = "hax_version")]
+    pub harness_version: Option<String>,
     pub devcontainer_version: String,
     pub ssh_key: Option<PathBuf>,
     pub ssh_alias: Option<String>,
     pub forward_env: Vec<String>,
     pub virtiofs_tag: String,
+    pub landlock_network: bool,
+    pub allowed_tcp_ports: Option<Vec<u16>>,
+    pub allowed_udp_ports: Option<Vec<u16>>,
     pub qemu_binary: String,
     pub qemu_img_binary: String,
     pub virtiofsd_binary: String,
@@ -58,13 +64,16 @@ impl Default for Profile {
             base_image_url: DEFAULT_BASE_IMAGE_URL.to_string(),
             base_image_name: DEFAULT_BASE_IMAGE_NAME.to_string(),
             base_image_sha256: DEFAULT_BASE_IMAGE_SHA256.to_string(),
-            harness: "omp".to_string(),
-            omp_version: DEFAULT_OMP_VERSION.to_string(),
+            harness: Harness::default(),
+            harness_version: None,
             devcontainer_version: DEFAULT_DEVCONTAINER_VERSION.to_string(),
             ssh_key: None,
             ssh_alias: None,
             forward_env: vec!["OPENROUTER_API_KEY".to_string()],
             virtiofs_tag: DEFAULT_VIRTIOFS_TAG.to_string(),
+            landlock_network: true,
+            allowed_tcp_ports: None,
+            allowed_udp_ports: None,
             qemu_binary: "qemu-system-x86_64".to_string(),
             qemu_img_binary: "qemu-img".to_string(),
             virtiofsd_binary: "/usr/libexec/virtiofsd".to_string(),
@@ -118,10 +127,13 @@ pub struct ResolvedProfile {
     pub disk_gib: u32,
     pub guest_user: String,
     pub guest_uid: u32,
-    pub harness: String,
-    pub omp_version: String,
+    pub harness: Harness,
+    pub harness_version: String,
     pub devcontainer_version: String,
     pub virtiofs_tag: String,
+    pub landlock_network: bool,
+    pub allowed_tcp_ports: Vec<u16>,
+    pub allowed_udp_ports: Vec<u16>,
     pub qemu_binary: String,
     pub qemu_img_binary: String,
     pub virtiofsd_binary: String,
@@ -196,6 +208,18 @@ impl ResolvedProfile {
             None => default_guest_user(paths)?,
         };
         let guest_uid = profile.guest_uid.unwrap_or_else(host_uid);
+        let harness_version = profile
+            .harness_version
+            .clone()
+            .unwrap_or_else(|| profile.harness.default_version().to_string());
+        let allowed_tcp_ports = profile
+            .allowed_tcp_ports
+            .clone()
+            .unwrap_or_else(|| DEFAULT_ALLOWED_TCP_PORTS.to_vec());
+        let allowed_udp_ports = profile
+            .allowed_udp_ports
+            .clone()
+            .unwrap_or_else(|| DEFAULT_ALLOWED_UDP_PORTS.to_vec());
 
         let state_dir = match &profile.state_dir {
             Some(path) => expand_user_path(&paths.home, path)?,
@@ -231,6 +255,8 @@ impl ResolvedProfile {
         validate_base_image_name(&profile.base_image_name)?;
         validate_sha256(&profile.base_image_sha256, name)?;
         validate_tag(&profile.virtiofs_tag, name)?;
+        validate_ports(&allowed_tcp_ports, "allowed_tcp_ports", name)?;
+        validate_ports(&allowed_udp_ports, "allowed_udp_ports", name)?;
         if let Some(alias) = &profile.ssh_alias {
             validate_ssh_alias(alias, name)?;
         }
@@ -238,8 +264,7 @@ impl ResolvedProfile {
         if guest_uid == 0 {
             bail!("profile '{name}': guest_uid must be non-zero");
         }
-        validate_non_empty(&profile.harness, "harness", name)?;
-        validate_non_empty(&profile.omp_version, "omp_version", name)?;
+        validate_non_empty(&harness_version, "harness_version", name)?;
         validate_non_empty(&profile.devcontainer_version, "devcontainer_version", name)?;
         validate_non_empty(&profile.base_image_url, "base_image_url", name)?;
         validate_non_empty(&profile.qemu_binary, "qemu_binary", name)?;
@@ -252,7 +277,7 @@ impl ResolvedProfile {
             validate_env_name(env_name, name)?;
         }
         validate_username(&guest_user, name)?;
-        validate_version(&profile.omp_version, "omp_version", name)?;
+        validate_version(&harness_version, "harness_version", name)?;
         validate_version(&profile.devcontainer_version, "devcontainer_version", name)?;
 
         let ssh_alias = profile
@@ -305,10 +330,13 @@ impl ResolvedProfile {
             disk_gib: profile.disk_gib,
             guest_user,
             guest_uid,
-            harness: profile.harness.clone(),
-            omp_version: profile.omp_version.clone(),
+            harness: profile.harness,
+            harness_version,
             devcontainer_version: profile.devcontainer_version.clone(),
             virtiofs_tag: profile.virtiofs_tag.clone(),
+            landlock_network: profile.landlock_network,
+            allowed_tcp_ports,
+            allowed_udp_ports,
             qemu_binary: profile.qemu_binary.clone(),
             qemu_img_binary: profile.qemu_img_binary.clone(),
             virtiofsd_binary: profile.virtiofsd_binary.clone(),
@@ -423,6 +451,13 @@ fn validate_tag(tag: &str, profile: &str) -> Result<()> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
         bail!("profile '{profile}': virtiofs_tag must match [A-Za-z0-9._-]+");
+    }
+    Ok(())
+}
+
+fn validate_ports(ports: &[u16], field: &str, profile: &str) -> Result<()> {
+    if ports.contains(&0) {
+        bail!("profile '{profile}': {field} must not contain port 0");
     }
     Ok(())
 }

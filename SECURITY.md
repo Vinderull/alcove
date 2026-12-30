@@ -26,7 +26,9 @@ boundaries. In short:
 - QEMU, virtiofsd, and the controller run as the invoking user under a systemd
   user unit; no host root, libvirt, TAP, or host-wide daemon is required.
 - Landlock confinement is best-effort. Unavailable or partial enforcement logs a
-  warning and continues.
+  warning and continues. With ABI V10 support it includes filesystem rules,
+  TCP/UDP port rules, Unix socket path resolution, and signal/abstract-socket
+  scopes.
 - Environment variables listed in `forward_env` are forwarded over SSH to the
   guest and are readable by workloads there.
 - Profile configuration and provisioning recipes are trusted host input.
@@ -39,13 +41,13 @@ boundaries. In short:
 - Leakage of forwarded secrets outside the intended guest connection
 - Command or path injection in profile handling, seed generation, or
   provisioning
-- Integrity-check bypasses for the base image or OMP download
+- Integrity-check bypasses for the base image or harness download (OMP/hax)
 
 ## Out of scope
 
 - Malicious profile configuration or intentionally forwarded credentials
 - Guest workloads modifying files in the configured shared workspace
-- Vulnerabilities in third-party guest images, packages, OMP, Podman, or
+- Vulnerabilities in third-party guest images, packages, OMP, hax, Podman, or
   devcontainers that do not cross the Alcove boundary
 - Running Alcove on unsupported hosts (non-Linux, no KVM, no systemd user
   session)

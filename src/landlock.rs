@@ -1,8 +1,9 @@
 use crate::config::ResolvedProfile;
 use anyhow::{Context, Result};
 use landlock::{
-    ABI, Access, AccessFs, CompatLevel, Compatible, LandlockStatus, PathBeneath, PathFd,
-    RestrictionStatus, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
+    ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, LandlockStatus, NetPort,
+    PathBeneath, PathFd, RestrictionStatus, Ruleset, RulesetAttr, RulesetCreatedAttr,
+    RulesetStatus, Scope,
 };
 use std::path::{Path, PathBuf};
 
@@ -74,14 +75,20 @@ fn mountpoint_ancestors(profile: &ResolvedProfile) -> Vec<PathBuf> {
 }
 
 fn apply_inner(profile: &ResolvedProfile) -> Result<RestrictionStatus> {
-    let abi = ABI::V6;
+    let abi = ABI::V10;
     let read = AccessFs::from_read(abi);
     let all = AccessFs::from_all(abi);
 
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
-        .handle_access(all)?
-        .create()?;
+        .handle_access(all)?;
+    if profile.landlock_network {
+        ruleset = ruleset.handle_access(AccessNet::from_all(abi))?;
+    }
+    // Prevent the confined process tree from signaling host processes outside
+    // this domain or connecting to abstract UNIX sockets outside it.
+    ruleset = ruleset.scope(Scope::from_all(abi))?;
+    let mut ruleset = ruleset.create()?;
 
     for path in read_paths(profile) {
         if !path.exists() {
@@ -137,6 +144,26 @@ fn apply_inner(profile: &ResolvedProfile) -> Result<RestrictionStatus> {
             .with_context(|| "landlock device rule /dev/kvm")?;
     }
 
+    if profile.landlock_network {
+        ruleset = ruleset
+            .add_rule(NetPort::new(profile.ssh_port, AccessNet::BindTcp))
+            .with_context(|| format!("landlock tcp bind rule port {}", profile.ssh_port))?;
+        for port in &profile.allowed_tcp_ports {
+            ruleset = ruleset
+                .add_rule(NetPort::new(*port, AccessNet::ConnectTcp))
+                .with_context(|| format!("landlock tcp connect rule port {port}"))?;
+        }
+        // QEMU's slirp uses ephemeral UDP sockets for guest DNS requests.
+        ruleset = ruleset
+            .add_rule(NetPort::new(0, AccessNet::BindUdp))
+            .context("landlock udp bind rule for ephemeral ports")?;
+        for port in &profile.allowed_udp_ports {
+            ruleset = ruleset
+                .add_rule(NetPort::new(*port, AccessNet::ConnectSendUdp))
+                .with_context(|| format!("landlock udp connect/send rule port {port}"))?;
+        }
+    }
+
     ruleset
         .restrict_self()
         .context("enforcing Landlock ruleset")
@@ -165,7 +192,7 @@ pub fn apply(profile: &ResolvedProfile) -> bool {
                         "Landlock ruleset was only partially enforced by this kernel"
                     );
                 } else {
-                    tracing::debug!("Landlock ruleset fully enforced (requested ABI V6)");
+                    tracing::debug!("Landlock ruleset fully enforced (requested ABI V10)");
                 }
                 true
             }
@@ -215,5 +242,8 @@ mod tests {
         assert!(write.contains(&profile.runtime_dir));
         assert!(write.contains(&profile.workspace));
         assert!(!write.contains(&PathBuf::from("/")));
+        assert!(profile.landlock_network);
+        assert_eq!(profile.allowed_tcp_ports, vec![22, 53, 80, 443]);
+        assert_eq!(profile.allowed_udp_ports, vec![53, 123]);
     }
 }
