@@ -26,15 +26,18 @@ boundaries. In short:
 - QEMU, virtiofsd, and the controller run as the invoking user under a systemd
   user unit with a private PID namespace; no host root, libvirt, TAP, or
   host-wide daemon is required.
-- Landlock confinement is best-effort. Unavailable or partial enforcement logs a
-  warning and continues. With ABI V10 support it includes filesystem rules,
-  TCP/UDP port rules, Unix socket path resolution, and signal/abstract-socket
-  scopes.
+ - Landlock confinement is best-effort. Unavailable or partial enforcement logs a
+   warning and continues. With ABI V10 support it includes filesystem rules,
+   TCP/UDP port rules, Unix socket path resolution, and signal/abstract-socket
+   scopes.
 - Environment variables listed in `forward_env` are forwarded over SSH to the
   guest and are readable by workloads there.
 - The guest account is non-root with no password, no `wheel` membership, and no
   `sudo` binary; root SSH and password authentication are disabled. Guest
   provisioning runs as root from cloud-init at boot, not through the guest user.
+- A root-owned systemd timer applies Fedora security updates daily
+  (`dnf -y upgrade --security`); `alcove update` triggers a full package and
+  tooling upgrade through cloud-init.
 - Profile configuration and provisioning recipes are trusted host input.
 
 ## In scope
