@@ -11,7 +11,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 fs2 = "0.4"
 hex = "0.4"
-sha2 = "0.10"
+sha2 = "0.11"
 libc = "0.2"
 landlock = "0.4"
 serde = { version = "1", features = ["derive"] }
