@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 
 /// Check whether the guest has the expected tooling installed.
 pub fn is_provisioned(profile: &ResolvedProfile) -> Result<bool> {
-    let check = "set -e; export XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\"; test -x /usr/local/bin/omp; command -v devcontainer >/dev/null 2>&1; command -v podman >/dev/null 2>&1; test -x /usr/local/bin/with-dev; systemctl --user is-active --quiet podman.socket";
+    let check = "set -e; export PATH=\"$HOME/.local/bin:$PATH\"; export XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\"; test -x \"$HOME/.local/bin/omp\"; command -v omp >/dev/null 2>&1; command -v devcontainer >/dev/null 2>&1; command -v podman >/dev/null 2>&1; test -x /usr/local/bin/with-dev; systemctl --user is-active --quiet podman.socket";
     let output = ssh::run_script(profile, check)?;
     Ok(output.status.success())
 }
@@ -58,6 +58,20 @@ systemctl --user enable --now podman.socket >/dev/null 2>&1 || true
 
 # devcontainer CLI (pinned)
 sudo npm install -g "@devcontainers/cli@{devcontainer_version_plain}" >/dev/null
+
+# Keep user-local binaries (OMP self-updates) on PATH for login/interactive shells.
+sudo tee /etc/profile.d/alcove-path.sh >/dev/null <<'PATHC'
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) export PATH="$HOME/.local/bin:$PATH" ;;
+esac
+PATHC
+for rc in "$HOME/.bashrc" "$HOME/.bash_profile"; do
+  touch "$rc"
+  if ! grep -q '# alcove: user-local binaries' "$rc"; then
+    printf '\n# alcove: user-local binaries\ncase ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac\n' >> "$rc"
+  fi
+done
 
 # Harness recipe
 {harness_install}
@@ -147,6 +161,8 @@ mod tests {
         assert!(script.contains("AcceptEnv OTHER_KEY"));
         assert!(script.contains("with-dev"));
         assert!(script.contains("omp-linux-x64"));
+        assert!(script.contains("$HOME/.local/bin/omp"));
+        assert!(script.contains("/etc/profile.d/alcove-path.sh"));
         assert!(script.contains("/home/alice/demo"));
         assert!(script.contains("mount -t virtiofs 'projects'"));
     }

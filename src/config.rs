@@ -52,7 +52,7 @@ impl Default for Profile {
             ssh_port: 2222,
             cpus: 4,
             ram_mb: 6144,
-            disk_gib: 100,
+            disk_gib: 40,
             guest_user: None,
             guest_uid: None,
             base_image_url: DEFAULT_BASE_IMAGE_URL.to_string(),
@@ -557,7 +557,7 @@ mod tests {
         assert_eq!(resolved.ssh_port, 2222);
         assert_eq!(resolved.cpus, 4);
         assert_eq!(resolved.ram_mb, 6144);
-        assert_eq!(resolved.disk_gib, 100);
+        assert_eq!(resolved.disk_gib, 40);
         assert_eq!(resolved.ssh_key.identity, home.join(".ssh/id_ed25519"));
         assert_eq!(
             resolved.base_image_path,

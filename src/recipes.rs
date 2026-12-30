@@ -32,7 +32,8 @@ base="https://github.com/can1357/oh-my-pi/releases/download/v{version_plain}"
 curl -fLsS "$base/omp-linux-x64" -o "$tmp/omp-linux-x64"
 curl -fLsS "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
 (cd "$tmp" && grep ' omp-linux-x64$' SHA256SUMS.txt | sha256sum -c - >/dev/null)
-sudo install -m 0755 "$tmp/omp-linux-x64" /usr/local/bin/omp
+install -Dm 0755 "$tmp/omp-linux-x64" "$HOME/.local/bin/omp"
+sudo rm -f /usr/local/bin/omp
 rm -rf "$tmp"
 trap - EXIT
 "#,
@@ -79,5 +80,8 @@ mod tests {
         assert!(script.contains("releases/download/v12.34.56"));
         assert!(script.contains("omp-linux-x64"));
         assert!(script.contains("sha256sum -c"));
+        assert!(script.contains("install -Dm 0755"));
+        assert!(script.contains("\"$HOME/.local/bin/omp\""));
+        assert!(script.contains("sudo rm -f /usr/local/bin/omp"));
     }
 }

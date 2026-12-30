@@ -67,15 +67,19 @@ pub fn wait_ready(profile: &ResolvedProfile, timeout: Duration) -> bool {
     false
 }
 
+const REMOTE_PATH_PREFIX: &str = "export PATH=\"$HOME/.local/bin:$PATH\"; ";
+
 /// OpenSSH joins remote argv with spaces without shell quoting. When more
 /// than one argument is supplied, quote each so `sh -c '...'` and similar
 /// commands arrive intact; a single argument keeps standard ssh string
-/// semantics.
+/// semantics. Remote commands also include the guest's user-local bin
+/// directory because non-interactive SSH sessions do not source shell startup
+/// files.
 fn append_remote_command(cmd: &mut Command, command: &[String]) {
     match command {
         [] => {}
         [single] => {
-            cmd.arg(single);
+            cmd.arg(format!("{REMOTE_PATH_PREFIX}{single}"));
         }
         many => {
             let joined = many
@@ -83,7 +87,7 @@ fn append_remote_command(cmd: &mut Command, command: &[String]) {
                 .map(|arg| crate::recipes::shell_quote(arg))
                 .collect::<Vec<_>>()
                 .join(" ");
-            cmd.arg(joined);
+            cmd.arg(format!("{REMOTE_PATH_PREFIX}{joined}"));
         }
     }
 }
@@ -121,6 +125,9 @@ pub fn run_script(profile: &ResolvedProfile, script: &str) -> Result<Output> {
             .stdin
             .as_mut()
             .context("ssh stdin pipe was not created")?;
+        stdin
+            .write_all(format!("{REMOTE_PATH_PREFIX}\n").as_bytes())
+            .context("writing PATH setup to ssh stdin")?;
         stdin
             .write_all(script.as_bytes())
             .context("writing script to ssh stdin")?;
