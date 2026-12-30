@@ -88,6 +88,8 @@ Key fields:
 | `ssh_alias` | Optional `~/.ssh/config` host alias. Defaults to `alcove-<profile>`. |
 | `ssh_port` | Loopback port forwarded to guest SSH. Defaults to `2222`. |
 | `cpus`, `ram_mb`, `disk_gib` | QEMU resources and overlay disk size. |
+| `guest_user` | Optional guest login name. Defaults to the host username. |
+| `guest_uid` | Optional guest UID. Defaults to the host UID. |
 | `guest_workspace` | Optional guest mount path. Defaults to `/home/<guest_user>/<workspace basename>`. |
 | `ssh_key` | Optional SSH private key path. |
 | `forward_env` | Environment variables forwarded over SSH. Defaults to `["OPENROUTER_API_KEY"]`. |
@@ -170,13 +172,15 @@ Then use **Remote-SSH: Connect to Host** and choose the alias printed by
 ## 7. Use devcontainers inside the VM
 
 Inside the guest, the host `workspace` is mounted over virtiofs at the
-corresponding guest path. For `workspace = "~/projects"`, host
-`~/projects/<repo>` is `/home/ryan/projects/<repo>` in the guest.
+corresponding guest path. With `workspace = "~/projects"` and the default
+derived guest user, host `~/projects/<repo>` appears at
+`/home/<guest_user>/projects/<repo>` (equivalently `~/projects/<repo>` inside
+the guest).
 
 From an `alcove ssh` shell:
 
 ```sh
-cd /home/ryan/projects/my-project
+cd ~/projects/my-project
 with-dev bash
 ```
 

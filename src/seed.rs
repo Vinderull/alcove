@@ -158,17 +158,18 @@ mod tests {
             runtime_dir: home.join(".run"),
             systemd_user_dir: home.join(".config/systemd/user"),
         };
-        let config =
-            crate::config::Config::parse("[profiles.dev]\nworkspace = \"~/projects/demo\"\n")
-                .unwrap();
+        let config = crate::config::Config::parse(
+            "[profiles.dev]\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\n",
+        )
+        .unwrap();
         let (name, profile) = config.select(None).unwrap();
         let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
         let meta = render_meta_data(&resolved);
         assert!(meta.contains("instance-id: alcove-dev-1"));
         let user_data = render_user_data(&resolved).unwrap();
-        assert!(user_data.contains("users:\n  - name: ryan\n    uid: 1000\n"));
+        assert!(user_data.contains("users:\n  - name: alice\n    uid: 1000\n"));
         assert!(user_data.contains("ssh-ed25519 AAAATEST test@example"));
-        assert!(user_data.contains("/home/ryan/demo"));
-        assert!(user_data.contains("mount -t virtiofs projects /home/ryan/demo"));
+        assert!(user_data.contains("/home/alice/demo"));
+        assert!(user_data.contains("mount -t virtiofs projects /home/alice/demo"));
     }
 }

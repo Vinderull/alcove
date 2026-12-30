@@ -11,7 +11,6 @@ pub const DEFAULT_BASE_IMAGE_URL: &str = "https://download.fedoraproject.org/pub
 pub const DEFAULT_BASE_IMAGE_NAME: &str = "Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2";
 pub const DEFAULT_BASE_IMAGE_SHA256: &str =
     "50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0";
-pub const DEFAULT_GUEST_USER: &str = "ryan";
 pub const DEFAULT_VIRTIOFS_TAG: &str = "projects";
 pub const DEFAULT_OMP_VERSION: &str = "19.9.0";
 pub const DEFAULT_DEVCONTAINER_VERSION: &str = "0.93.0";
@@ -26,8 +25,8 @@ pub struct Profile {
     pub cpus: u32,
     pub ram_mb: u32,
     pub disk_gib: u32,
-    pub guest_user: String,
-    pub guest_uid: u32,
+    pub guest_user: Option<String>,
+    pub guest_uid: Option<u32>,
     pub base_image_url: String,
     pub base_image_name: String,
     pub base_image_sha256: String,
@@ -54,8 +53,8 @@ impl Default for Profile {
             cpus: 4,
             ram_mb: 6144,
             disk_gib: 100,
-            guest_user: DEFAULT_GUEST_USER.to_string(),
-            guest_uid: 1000,
+            guest_user: None,
+            guest_uid: None,
             base_image_url: DEFAULT_BASE_IMAGE_URL.to_string(),
             base_image_name: DEFAULT_BASE_IMAGE_NAME.to_string(),
             base_image_sha256: DEFAULT_BASE_IMAGE_SHA256.to_string(),
@@ -192,6 +191,12 @@ impl ResolvedProfile {
         let workspace = expand_user_path(&paths.home, workspace)?;
         validate_workspace(&paths.home, &workspace)?;
 
+        let guest_user = match &profile.guest_user {
+            Some(user) => user.clone(),
+            None => default_guest_user(paths)?,
+        };
+        let guest_uid = profile.guest_uid.unwrap_or_else(host_uid);
+
         let state_dir = match &profile.state_dir {
             Some(path) => expand_user_path(&paths.home, path)?,
             None => paths.profiles_state_dir().join(name),
@@ -217,11 +222,7 @@ impl ResolvedProfile {
                 let name = workspace.file_name().with_context(|| {
                     format!("workspace has no directory name: {}", workspace.display())
                 })?;
-                PathBuf::from(format!(
-                    "/home/{}/{}",
-                    profile.guest_user,
-                    name.to_string_lossy()
-                ))
+                PathBuf::from(format!("/home/{}/{}", guest_user, name.to_string_lossy()))
             }
         };
         validate_guest_path(&guest_workspace)?;
@@ -233,7 +234,10 @@ impl ResolvedProfile {
         if let Some(alias) = &profile.ssh_alias {
             validate_ssh_alias(alias, name)?;
         }
-        validate_non_empty(&profile.guest_user, "guest_user", name)?;
+        validate_non_empty(&guest_user, "guest_user", name)?;
+        if guest_uid == 0 {
+            bail!("profile '{name}': guest_uid must be non-zero");
+        }
         validate_non_empty(&profile.harness, "harness", name)?;
         validate_non_empty(&profile.omp_version, "omp_version", name)?;
         validate_non_empty(&profile.devcontainer_version, "devcontainer_version", name)?;
@@ -247,7 +251,7 @@ impl ResolvedProfile {
         for env_name in &profile.forward_env {
             validate_env_name(env_name, name)?;
         }
-        validate_username(&profile.guest_user, name)?;
+        validate_username(&guest_user, name)?;
         validate_version(&profile.omp_version, "omp_version", name)?;
         validate_version(&profile.devcontainer_version, "devcontainer_version", name)?;
 
@@ -299,8 +303,8 @@ impl ResolvedProfile {
             cpus: profile.cpus,
             ram_mb: profile.ram_mb,
             disk_gib: profile.disk_gib,
-            guest_user: profile.guest_user.clone(),
-            guest_uid: profile.guest_uid,
+            guest_user,
+            guest_uid,
             harness: profile.harness.clone(),
             omp_version: profile.omp_version.clone(),
             devcontainer_version: profile.devcontainer_version.clone(),
@@ -326,6 +330,30 @@ impl ResolvedProfile {
             self.known_hosts_path.display()
         )
     }
+}
+
+fn default_guest_user(paths: &Paths) -> Result<String> {
+    if let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("LOGNAME"))
+        && !user.trim().is_empty()
+    {
+        return Ok(user);
+    }
+    paths
+        .home
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .with_context(|| {
+            format!(
+                "cannot derive guest_user from USER/LOGNAME or home {}; set profile guest_user",
+                paths.home.display()
+            )
+        })
+}
+
+fn host_uid() -> u32 {
+    unsafe { libc::getuid() }
 }
 
 fn validate_profile_name(name: &str) -> Result<()> {
@@ -510,7 +538,7 @@ mod tests {
 
     fn basic_config(workspace: &str) -> String {
         format!(
-            "default_profile = \"omp-dev\"\n\n[profiles.omp-dev]\nworkspace = \"{workspace}\"\n"
+            "default_profile = \"omp-dev\"\n\n[profiles.omp-dev]\nworkspace = \"{workspace}\"\nguest_user = \"alice\"\nguest_uid = 1000\n"
         )
     }
 
@@ -522,7 +550,10 @@ mod tests {
         assert_eq!(name, "omp-dev");
         let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
         assert_eq!(resolved.workspace, home.join("projects/alcove"));
-        assert_eq!(resolved.guest_workspace, PathBuf::from("/home/ryan/alcove"));
+        assert_eq!(
+            resolved.guest_workspace,
+            PathBuf::from("/home/alice/alcove")
+        );
         assert_eq!(resolved.ssh_port, 2222);
         assert_eq!(resolved.cpus, 4);
         assert_eq!(resolved.ram_mb, 6144);
@@ -533,6 +564,20 @@ mod tests {
             paths.images_dir().join(DEFAULT_BASE_IMAGE_NAME)
         );
         assert_eq!(resolved.unit_name(), "alcove@omp-dev.service");
+    }
+
+    #[test]
+    fn derives_guest_user_and_uid_when_omitted() {
+        let (_dir, _home, paths) = test_home();
+        let config = Config::parse("[profiles.dev]\nworkspace = \"~/projects/demo\"\n").unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        assert!(!resolved.guest_user.trim().is_empty());
+        assert_ne!(resolved.guest_uid, 0);
+        assert_eq!(
+            resolved.guest_workspace,
+            PathBuf::from(format!("/home/{}/demo", resolved.guest_user))
+        );
     }
 
     #[test]
@@ -598,7 +643,7 @@ mod tests {
             home.join(".ssh/id_ed25519").display()
         )));
         assert!(output.contains("Port 2222"));
-        assert!(output.contains("User ryan"));
+        assert!(output.contains("User alice"));
     }
 
     #[test]

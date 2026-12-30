@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "User-space, profile-based QEMU VMs for coding agents and devcontainers"
 license = "Apache-2.0"
+repository = "https://github.com/Vinderull/alcove"
 
 [dependencies]
 anyhow = "1"

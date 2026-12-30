@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 
 /// Check whether the guest has the expected tooling installed.
 pub fn is_provisioned(profile: &ResolvedProfile) -> Result<bool> {
-    let check = "test -x /usr/local/bin/omp && command -v devcontainer >/dev/null 2>&1 && command -v podman >/dev/null 2>&1";
+    let check = "set -e; export XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\"; test -x /usr/local/bin/omp; command -v devcontainer >/dev/null 2>&1; command -v podman >/dev/null 2>&1; test -x /usr/local/bin/with-dev; systemctl --user is-active --quiet podman.socket";
     let output = ssh::run_script(profile, check)?;
     Ok(output.status.success())
 }
@@ -127,7 +127,7 @@ mod tests {
             systemd_user_dir: home.join(".config/systemd/user"),
         };
         let config = Config::parse(
-            "[profiles.dev]\nworkspace = \"~/projects/demo\"\nforward_env = [\"OPENROUTER_API_KEY\", \"OTHER_KEY\"]\n",
+            "[profiles.dev]\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\nforward_env = [\"OPENROUTER_API_KEY\", \"OTHER_KEY\"]\n",
         )
         .unwrap();
         let (name, profile) = config.select(None).unwrap();
@@ -147,7 +147,7 @@ mod tests {
         assert!(script.contains("AcceptEnv OTHER_KEY"));
         assert!(script.contains("with-dev"));
         assert!(script.contains("omp-linux-x64"));
-        assert!(script.contains("/home/ryan/demo"));
+        assert!(script.contains("/home/alice/demo"));
         assert!(script.contains("mount -t virtiofs 'projects'"));
     }
 }
