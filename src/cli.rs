@@ -57,6 +57,10 @@ pub enum Command {
     Provision,
     /// Alias for provision (restarts and reruns cloud-init provisioning)
     Update,
+    /// Build a local provisioning template shared by matching profiles
+    TemplateBuild,
+    /// Remove all local provisioning templates
+    TemplateRemove,
     /// Enable login auto-start for the profile's systemd user unit
     Enable,
     /// Disable login auto-start for the profile's systemd user unit
@@ -148,5 +152,14 @@ mod tests {
         assert_eq!(cli.command, Command::Logs { follow: true });
         let cli = Cli::try_parse_from(["alcove", "destroy", "--yes"]).unwrap();
         assert_eq!(cli.command, Command::Destroy { yes: true });
+    }
+
+    #[test]
+    fn parses_template_commands() {
+        let cli = Cli::try_parse_from(["alcove", "-p", "dev", "template-build"]).unwrap();
+        assert_eq!(cli.profile.as_deref(), Some("dev"));
+        assert_eq!(cli.command, Command::TemplateBuild);
+        let cli = Cli::try_parse_from(["alcove", "template-remove"]).unwrap();
+        assert_eq!(cli.command, Command::TemplateRemove);
     }
 }

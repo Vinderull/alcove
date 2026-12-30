@@ -5,6 +5,7 @@ use crate::paths::{
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,9 @@ pub const DEFAULT_BASE_IMAGE_SHA256: &str =
 pub const DEFAULT_VIRTIOFS_TAG: &str = "projects";
 pub const DEFAULT_DEVCONTAINER_VERSION: &str = "0.93.0";
 pub const DEFAULT_ALLOWED_TCP_PORTS: &[u16] = &[22, 53, 80, 443];
+/// Minimum virtual disk size used for local templates. Larger profile disks
+/// are created as larger overlays; smaller profiles fall back to the base image.
+pub const TEMPLATE_DISK_GIB: u32 = 40;
 pub const DEFAULT_ALLOWED_UDP_PORTS: &[u16] = &[53, 123];
 
 /// Threat-model posture for how the guest and host exchange project files.
@@ -133,6 +137,7 @@ pub struct ResolvedProfile {
     pub base_image_name: String,
     pub base_image_sha256: String,
     pub base_image_path: PathBuf,
+    pub template_path: PathBuf,
     pub disk_path: PathBuf,
     pub seed_iso_path: PathBuf,
     pub user_data_path: PathBuf,
@@ -327,6 +332,14 @@ impl ResolvedProfile {
             .unwrap_or_else(|| format!("alcove-{name}"));
         let runtime_dir = paths.runtime_dir.join(format!("alcove-{name}"));
         let base_image_path = paths.images_dir().join(&profile.base_image_name);
+        let mut template_digest = Sha256::new();
+        template_digest.update(profile.base_image_sha256.as_bytes());
+        template_digest.update(b"\0");
+        template_digest.update(profile.devcontainer_version.as_bytes());
+        template_digest.update(b"\0template-v2");
+        let digest = template_digest.finalize();
+        let template_key: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
+        let template_path = paths.templates_dir().join(format!("{template_key}.qcow2"));
         let disk_path = state_dir.join("disk.qcow2");
         let seed_iso_path = state_dir.join("seed.iso");
         let user_data_path = state_dir.join("user-data");
@@ -344,6 +357,7 @@ impl ResolvedProfile {
             ("state_dir", &state_dir),
             ("guest_workspace", &guest_workspace),
             ("base_image_path", &base_image_path),
+            ("template_path", &template_path),
             ("disk_path", &disk_path),
             ("seed_iso_path", &seed_iso_path),
             ("user_data_path", &user_data_path),
@@ -362,6 +376,7 @@ impl ResolvedProfile {
             validate_text_path(path, field)?;
         }
         for (field, path) in [
+            ("template_path", &template_path),
             ("disk_path", &disk_path),
             ("seed_iso_path", &seed_iso_path),
             ("console_log_path", &console_log_path),
@@ -384,6 +399,7 @@ impl ResolvedProfile {
             base_image_name: profile.base_image_name.clone(),
             base_image_sha256: profile.base_image_sha256.clone(),
             base_image_path,
+            template_path,
             disk_path,
             seed_iso_path,
             user_data_path,
@@ -710,6 +726,26 @@ mod tests {
             paths.images_dir().join(DEFAULT_BASE_IMAGE_NAME)
         );
         assert_eq!(resolved.unit_name(), "alcove@omp-dev.service");
+    }
+
+    #[test]
+    fn template_path_is_content_addressed() {
+        let (_dir, _home, paths) = test_home();
+        let config = Config::parse(&basic_config("~/projects/alcove")).unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        let file_name = resolved
+            .template_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(file_name.len(), "000000000000000000000000.qcow2".len());
+        assert!(!file_name.contains("alice"));
+        assert_eq!(
+            resolved.template_path.parent(),
+            Some(paths.templates_dir().as_path())
+        );
     }
 
     #[test]
