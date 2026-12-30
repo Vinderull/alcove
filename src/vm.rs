@@ -1,6 +1,6 @@
-use crate::config::ResolvedProfile;
+use crate::cloudinit::ensure_seed;
+use crate::config::{ResolvedProfile, WorkspaceMode};
 use crate::image::{ensure_base_image, ensure_overlay};
-use crate::seed::ensure_seed;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -37,7 +37,9 @@ pub fn prepare(profile: &ResolvedProfile) -> Result<()> {
 pub fn check_prereqs(profile: &ResolvedProfile) -> Result<()> {
     require_binary(&profile.qemu_binary)?;
     require_binary(&profile.qemu_img_binary)?;
-    require_binary(&profile.virtiofsd_binary)?;
+    if profile.workspace_mode == WorkspaceMode::Shared {
+        require_binary(&profile.virtiofsd_binary)?;
+    }
     require_binary(&profile.xorriso_binary)?;
     require_binary(&profile.passt_binary)?;
     for binary in ["curl", "ssh", "systemctl", "tail", "journalctl"] {
@@ -105,7 +107,7 @@ pub fn qemu_args(profile: &ResolvedProfile) -> Vec<OsString> {
     let passt_sock = passt_socket_path(profile).display().to_string();
     let netdev = format!("stream,id=net0,server=off,addr.type=unix,addr.path={passt_sock}");
 
-    [
+    let mut args: Vec<OsString> = [
         "-name",
         &profile.name,
         "-machine",
@@ -131,13 +133,6 @@ pub fn qemu_args(profile: &ResolvedProfile) -> Vec<OsString> {
         &netdev,
         "-device",
         "virtio-net-pci,netdev=net0",
-        "-chardev",
-        &format!("socket,id=char0,path={vfs_sock}"),
-        "-device",
-        &format!(
-            "vhost-user-fs-pci,chardev=char0,tag={}",
-            profile.virtiofs_tag
-        ),
         "-sandbox",
         "on,obsolete=deny,spawn=deny,resourcecontrol=deny",
         "-display",
@@ -153,7 +148,50 @@ pub fn qemu_args(profile: &ResolvedProfile) -> Vec<OsString> {
     ]
     .iter()
     .map(|s| OsString::from(*s))
-    .collect()
+    .collect::<Vec<_>>();
+
+    // The workspace share exists only in shared mode; seed mode runs QEMU
+    // without exposing any host filesystem to the guest.
+    if profile.workspace_mode == WorkspaceMode::Shared {
+        args.push("-chardev".into());
+        args.push(format!("socket,id=char0,path={vfs_sock}").into());
+        args.push("-device".into());
+        args.push(
+            format!(
+                "vhost-user-fs-pci,chardev=char0,tag={}",
+                profile.virtiofs_tag
+            )
+            .into(),
+        );
+    }
+    args
+}
+
+/// Build the full virtiofsd argument vector (excluding argv[0]).
+///
+/// If Landlock is active, it already confines virtiofsd and the namespace
+/// sandbox's /proc/self/uid_map writes are denied by the Landlock policy.
+/// Without Landlock, keep virtiofsd's own namespace sandbox as fallback.
+///
+/// A read-only profile adds `--readonly`, which makes virtiofsd reject guest
+/// write accesses at the FUSE layer. Guest mount options alone are not
+/// sufficient: the guest could remount the export read-write.
+pub fn virtiofs_args(profile: &ResolvedProfile, landlock_active: bool) -> Vec<OsString> {
+    let sandbox = if landlock_active { "none" } else { "namespace" };
+    let mut args: Vec<OsString> = vec![
+        "--socket-path".into(),
+        profile.virtiofs_sock_path.as_os_str().to_owned(),
+        "--shared-dir".into(),
+        profile.workspace.as_os_str().to_owned(),
+        "--cache=auto".into(),
+        format!("--sandbox={sandbox}").into(),
+        "--xattr".into(),
+        "--log-level=error".into(),
+    ];
+    if profile.workspace_readonly {
+        args.push("--readonly".into());
+    }
+    args
 }
 
 struct ChildGuard {
@@ -183,7 +221,7 @@ impl Drop for ChildGuard {
 /// Run virtiofsd and QEMU in the foreground until QEMU exits.
 pub fn run(profile: &ResolvedProfile) -> Result<()> {
     prepare_dirs(profile)?;
-    cleanup_runtime_files(profile);
+    cleanup_runtime_files(profile)?;
 
     // passt needs to write /proc/<pid>/uid_map while setting up its user
     // namespace, so this first ruleset permits /proc writes; QEMU/virtiofsd
@@ -227,44 +265,47 @@ pub fn run(profile: &ResolvedProfile) -> Result<()> {
 
     let _ = File::create(&profile.console_log_path)
         .with_context(|| format!("truncating {}", profile.console_log_path.display()))?;
-    let vfs_log = File::create(&profile.virtiofsd_log_path)
-        .with_context(|| format!("truncating {}", profile.virtiofsd_log_path.display()))?;
-    let vfs_err = vfs_log.try_clone().context("cloning virtiofsd log")?;
+    // Seed mode exposes no host filesystem to the guest: skip virtiofsd
+    // entirely; `alcove up` snapshots the workspace over SSH instead.
+    let _vfs_guard = if profile.workspace_mode == WorkspaceMode::Shared {
+        let vfs_log = File::create(&profile.virtiofsd_log_path)
+            .with_context(|| format!("truncating {}", profile.virtiofsd_log_path.display()))?;
+        let vfs_err = vfs_log.try_clone().context("cloning virtiofsd log")?;
 
-    tracing::info!("starting virtiofsd for {}", profile.workspace.display());
-    // If Landlock is active, it already confines virtiofsd and the namespace
-    // sandbox's /proc/self/uid_map writes are denied by the Landlock policy.
-    // Without Landlock, keep virtiofsd's own namespace sandbox as fallback.
-    let vfs_sandbox = if landlock_active { "none" } else { "namespace" };
-    let mut vfs_child = Command::new(&profile.virtiofsd_binary)
-        .args(["--socket-path"])
-        .arg(&profile.virtiofs_sock_path)
-        .args(["--shared-dir"])
-        .arg(&profile.workspace)
-        .args(["--cache=auto"])
-        .arg(format!("--sandbox={vfs_sandbox}"))
-        .args(["--xattr", "--log-level=error"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(vfs_log))
-        .stderr(Stdio::from(vfs_err))
-        .spawn()
-        .with_context(|| format!("spawning {}", profile.virtiofsd_binary))?;
+        tracing::info!(
+            "starting virtiofsd for {} (read-only: {})",
+            profile.workspace.display(),
+            profile.workspace_readonly
+        );
+        let mut vfs_child = Command::new(&profile.virtiofsd_binary)
+            .args(virtiofs_args(profile, landlock_active))
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(vfs_log))
+            .stderr(Stdio::from(vfs_err))
+            .spawn()
+            .with_context(|| format!("spawning {}", profile.virtiofsd_binary))?;
 
-    if let Err(err) = wait_for_socket(
-        &profile.virtiofs_sock_path,
-        Duration::from_secs(10),
-        &mut vfs_child,
-        "virtiofsd",
-    ) {
-        let _ = vfs_child.kill();
-        let _ = vfs_child.wait();
-        let log = fs::read_to_string(&profile.virtiofsd_log_path).unwrap_or_default();
-        if !log.trim().is_empty() {
-            tracing::error!("virtiofsd log:\n{log}");
+        if let Err(err) = wait_for_socket(
+            &profile.virtiofs_sock_path,
+            Duration::from_secs(10),
+            &mut vfs_child,
+            "virtiofsd",
+        ) {
+            let _ = vfs_child.kill();
+            let _ = vfs_child.wait();
+            let log = fs::read_to_string(&profile.virtiofsd_log_path).unwrap_or_default();
+            if !log.trim().is_empty() {
+                tracing::error!("virtiofsd log:\n{log}");
+            }
+            return Err(err);
         }
-        return Err(err);
-    }
-    let _vfs_guard = ChildGuard::new(vfs_child, "virtiofsd");
+        Some(ChildGuard::new(vfs_child, "virtiofsd"))
+    } else {
+        tracing::info!(
+            "workspace_mode = \"seed\": no workspace share; the workspace is snapshotted by `alcove up`"
+        );
+        None
+    };
 
     tracing::info!(
         "starting QEMU for profile '{}' ({} vCPU, {} MiB)",
@@ -278,7 +319,7 @@ pub fn run(profile: &ResolvedProfile) -> Result<()> {
         .spawn()
         .with_context(|| format!("spawning {}", profile.qemu_binary))?;
     let status = qemu.wait().context("waiting for QEMU")?;
-    cleanup_runtime_files(profile);
+    let _ = cleanup_runtime_files(profile);
 
     if status.success() || status.code().is_none() {
         Ok(())
@@ -325,7 +366,12 @@ fn wait_for_socket(path: &Path, timeout: Duration, child: &mut Child, name: &str
     bail!("timed out waiting for virtiofsd socket {}", path.display())
 }
 
-fn cleanup_runtime_files(profile: &ResolvedProfile) {
+/// Sweep stale sockets/pidfiles from a previous run but keep the runtime
+/// directory itself: passt, virtiofsd, and QEMU create their files inside
+/// it, and removing it here broke cold boots with socket-bind ENOENTs
+/// ("Failed to bind UNIX domain socket"). Recreate defensively so the
+/// invariant holds even if something removed the directory meanwhile.
+fn cleanup_runtime_files(profile: &ResolvedProfile) -> Result<()> {
     for path in [
         &profile.virtiofs_sock_path,
         &profile.qmp_sock_path,
@@ -334,7 +380,7 @@ fn cleanup_runtime_files(profile: &ResolvedProfile) {
     ] {
         let _ = fs::remove_file(path);
     }
-    let _ = fs::remove_dir(&profile.runtime_dir);
+    ensure_private_dir(&profile.runtime_dir)
 }
 
 #[cfg(test)]
@@ -366,7 +412,7 @@ mod tests {
     #[test]
     fn qemu_args_cover_core_devices() {
         let (_dir, profile) = resolved(
-            "[profiles.dev]\nworkspace = \"~/projects/demo\"\nssh_port = 2323\ncpus = 2\nram_mb = 4096\n",
+            "[profiles.dev]\nworkspace_mode = \"shared\"\nworkspace = \"~/projects/demo\"\nssh_port = 2323\ncpus = 2\nram_mb = 4096\n",
         );
         let args: Vec<String> = qemu_args(&profile)
             .into_iter()
@@ -391,6 +437,52 @@ mod tests {
         assert!(!joined.contains("virtio-gpu"));
         assert!(!joined.contains("e1000"));
         assert!(!joined.contains("rtl8139"));
+    }
+
+    #[test]
+    fn virtiofs_args_follow_sandbox_mode_and_readonly_flag() {
+        let (_dir, profile) = resolved(
+            "[profiles.dev]\nworkspace_mode = \"shared\"\nworkspace = \"~/projects/demo\"\n",
+        );
+        let args: Vec<String> = virtiofs_args(&profile, false)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.first().map(String::as_str), Some("--socket-path"));
+        assert!(args.contains(&"--shared-dir".to_string()));
+        assert!(args.contains(&profile.workspace.display().to_string()));
+        assert!(args.contains(&"--sandbox=namespace".to_string()));
+        assert!(!args.contains(&"--readonly".to_string()));
+
+        let confined: Vec<String> = virtiofs_args(&profile, true)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(confined.contains(&"--sandbox=none".to_string()));
+
+        let (_dir, ro_profile) = resolved(
+            "[profiles.dev]\nworkspace_mode = \"shared\"\nworkspace = \"~/projects/demo\"\nworkspace_readonly = true\n",
+        );
+        let ro_args: Vec<String> = virtiofs_args(&ro_profile, true)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(ro_args.contains(&"--readonly".to_string()));
+    }
+
+    #[test]
+    fn seed_mode_omits_workspace_share() {
+        let (_dir, profile) = resolved(
+            "[profiles.dev]\nworkspace_mode = \"seed\"\nworkspace = \"~/projects/demo\"\n",
+        );
+        let args: Vec<String> = qemu_args(&profile)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let joined = args.join(" ");
+        assert!(!joined.contains("vhost-user-fs-pci"));
+        assert!(!joined.contains("virtiofs.sock"));
+        assert!(joined.contains("-machine q35,accel=kvm"));
     }
 
     #[test]

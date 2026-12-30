@@ -1,6 +1,6 @@
 [package]
 name = "alcove"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 description = "User-space, profile-based QEMU VMs for coding agents and devcontainers"
 license = "Apache-2.0"

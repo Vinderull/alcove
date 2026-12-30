@@ -18,10 +18,30 @@ pub const DEFAULT_DEVCONTAINER_VERSION: &str = "0.93.0";
 pub const DEFAULT_ALLOWED_TCP_PORTS: &[u16] = &[22, 53, 80, 443];
 pub const DEFAULT_ALLOWED_UDP_PORTS: &[u16] = &[53, 123];
 
+/// Threat-model posture for how the guest and host exchange project files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceMode {
+    /// Semi-trusted: live virtiofs share of a host workspace (read-write, or
+    /// read-only with `workspace_readonly`). The host directory is exposed to
+    /// the guest, and guest writes land directly in it. Opt-in: profiles
+    /// omitting `workspace_mode` default to `seed`.
+    Shared,
+    /// Untrusted (the default): no host share. `alcove up` snapshots
+    /// `workspace` into the guest over the existing SSH channel (works for
+    /// private repositories; no credentials are handled); changes return only
+    /// as review-visible patches via `alcove collect` or a git push you
+    /// configure yourself.
+    #[default]
+    Seed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Profile {
     pub workspace: Option<PathBuf>,
+    pub workspace_readonly: bool,
+    pub workspace_mode: WorkspaceMode,
     pub state_dir: Option<PathBuf>,
     pub guest_workspace: Option<PathBuf>,
     pub ssh_port: u16,
@@ -55,6 +75,8 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             workspace: None,
+            workspace_readonly: false,
+            workspace_mode: WorkspaceMode::default(),
             state_dir: None,
             guest_workspace: None,
             ssh_port: 2222,
@@ -102,6 +124,8 @@ pub struct SshKey {
 pub struct ResolvedProfile {
     pub name: String,
     pub workspace: PathBuf,
+    pub workspace_readonly: bool,
+    pub workspace_mode: WorkspaceMode,
     pub guest_workspace: PathBuf,
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
@@ -200,14 +224,18 @@ impl ResolvedProfile {
     pub fn new(name: &str, profile: &Profile, paths: &Paths) -> Result<Self> {
         validate_profile_name(name)?;
 
+        let home_canonical = canonicalize_path(&paths.home)?;
+        validate_text_path(&home_canonical, "home")?;
+
         let workspace = profile
             .workspace
             .as_ref()
             .with_context(|| format!("profile '{name}' is missing workspace"))?;
-        let home_canonical = canonicalize_path(&paths.home)?;
-        validate_text_path(&home_canonical, "home")?;
         let workspace = canonicalize_path(&expand_user_path(&paths.home, workspace)?)?;
         validate_workspace(&home_canonical, &workspace)?;
+        if profile.workspace_mode == WorkspaceMode::Seed && profile.workspace_readonly {
+            bail!("profile '{name}': workspace_readonly requires workspace_mode = \"shared\"");
+        }
 
         let guest_user = match &profile.guest_user {
             Some(user) => user.clone(),
@@ -347,6 +375,8 @@ impl ResolvedProfile {
         Ok(Self {
             name: name.to_string(),
             workspace,
+            workspace_readonly: profile.workspace_readonly,
+            workspace_mode: profile.workspace_mode,
             guest_workspace,
             state_dir,
             runtime_dir,
@@ -672,12 +702,58 @@ mod tests {
         assert_eq!(resolved.cpus, 4);
         assert_eq!(resolved.ram_mb, 4096);
         assert_eq!(resolved.disk_gib, 40);
+        assert!(!resolved.workspace_readonly);
+        assert_eq!(resolved.workspace_mode, WorkspaceMode::Seed);
         assert_eq!(resolved.ssh_key.identity, home.join(".ssh/id_ed25519"));
         assert_eq!(
             resolved.base_image_path,
             paths.images_dir().join(DEFAULT_BASE_IMAGE_NAME)
         );
         assert_eq!(resolved.unit_name(), "alcove@omp-dev.service");
+    }
+
+    #[test]
+    fn seed_mode_resolves_snapshot_source() {
+        let (_dir, home, paths) = test_home();
+        let config = Config::parse(
+            "[profiles.s]\nworkspace_mode = \"seed\"\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\n",
+        )
+        .unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        assert_eq!(resolved.workspace_mode, WorkspaceMode::Seed);
+        assert_eq!(resolved.workspace, home.join("projects/demo"));
+        assert_eq!(resolved.guest_workspace, PathBuf::from("/home/alice/demo"));
+    }
+
+    #[test]
+    fn seed_mode_rejects_readonly_and_stale_repo_keys() {
+        let (_dir, _home, paths) = test_home();
+        let readonly = Config::parse(
+            "[profiles.s]\nworkspace_mode = \"seed\"\nworkspace = \"~/projects\"\nworkspace_readonly = true\n",
+        )
+        .unwrap();
+        let (name, profile) = readonly.select(None).unwrap();
+        assert!(ResolvedProfile::new(name, profile, &paths).is_err());
+
+        // Removed clone-mode keys are rejected by deny_unknown_fields.
+        assert!(
+            Config::parse(
+                "[profiles.s]\nworkspace = \"~/p\"\nrepo_url = \"https://e.com/a.git\"\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_workspace_readonly_flag() {
+        let (_dir, _home, paths) = test_home();
+        let config =
+            Config::parse(            "[profiles.x]\nworkspace_mode = \"shared\"\nworkspace = \"~/projects\"\nworkspace_readonly = true\n",)
+                .unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        assert!(resolved.workspace_readonly);
     }
 
     #[test]

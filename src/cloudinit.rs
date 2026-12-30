@@ -1,4 +1,9 @@
-use crate::config::ResolvedProfile;
+//! Cloud-init NoCloud seed media: user-data/meta-data rendering, reprovision
+//! revisions, and the seed ISO builder. Distinct from [`crate::datapath`],
+//! which handles workspace-snapshot seeding and the collect/sync/reseed data
+//! paths.
+
+use crate::config::{ResolvedProfile, WorkspaceMode};
 use crate::provision;
 use crate::state::write_atomic;
 use anyhow::{Context, Result, bail};
@@ -41,6 +46,24 @@ pub fn render_user_data(profile: &ResolvedProfile) -> Result<String> {
     let guest_owner_yaml =
         serde_json::to_string(&format!("{}:{}", profile.guest_user, profile.guest_user))
             .context("encoding cloud-init guest owner")?;
+    // virtiofsd enforces read-only exports with --readonly; mirroring `ro` in
+    // the guest mount options keeps guest tools from attempting writes that
+    // would fail anyway.
+    let mount_options = if profile.workspace_readonly {
+        "defaults,nofail,ro,x-systemd.device-timeout=10s"
+    } else {
+        "defaults,nofail,x-systemd.device-timeout=10s"
+    };
+
+    // Seed mode exposes no live host filesystem: omit the virtiofs mount.
+    let mounts_block = if profile.workspace_mode == WorkspaceMode::Shared {
+        format!(
+            "mounts:\n  - [{tag_yaml}, {guest_workspace_yaml}, \"virtiofs\", \"{mount_options}\", \"0\", \"0\"]\n"
+        )
+    } else {
+        String::new()
+    };
+
     let provision_script = provision::render_provision_script(profile)?;
     let provision_script_yaml =
         serde_json::to_string(&provision_script).context("encoding cloud-init provision script")?;
@@ -65,9 +88,7 @@ growpart:
   devices: ['/']
 resize_rootfs: true
 package_update: false
-mounts:
-  - [{tag_yaml}, {guest_workspace_yaml}, "virtiofs", "defaults,nofail,x-systemd.device-timeout=10s", "0", "0"]
-write_files:
+{mounts_block}write_files:
   - path: /usr/local/sbin/alcove-provision.sh
     owner: root:root
     permissions: '0755'
@@ -81,8 +102,7 @@ runcmd:
         uid = profile.guest_uid,
         gecos = profile.guest_user,
         public_key_yaml = public_key_yaml,
-        tag_yaml = tag_yaml,
-        guest_workspace_yaml = guest_workspace_yaml,
+        mounts_block = mounts_block,
         guest_owner_yaml = guest_owner_yaml,
         guest_home_yaml = guest_home_yaml,
         provision_script_yaml = provision_script_yaml,
@@ -225,7 +245,7 @@ mod tests {
             systemd_user_dir: home.join(".config/systemd/user"),
         };
         let config = crate::config::Config::parse(
-            "[profiles.dev]\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\n",
+            "[profiles.dev]\nworkspace_mode = \"shared\"\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\n",
         )
         .unwrap();
         let (name, profile) = config.select(None).unwrap();
@@ -240,6 +260,7 @@ mod tests {
         assert!(!user_data.contains("groups: [wheel]"));
         assert!(user_data.contains("ssh-ed25519 AAAATEST test@example"));
         assert!(user_data.contains("\"projects\", \"/home/alice/demo\", \"virtiofs\""));
+        assert!(user_data.contains("\"defaults,nofail,x-systemd.device-timeout=10s\""));
         assert!(user_data.contains("ssh_deletekeys: false"));
         assert!(user_data.contains("write_files:\n  - path: /usr/local/sbin/alcove-provision.sh"));
         assert!(user_data.contains("runcmd:\n  - [chown, \"alice:alice\", \"/home/alice\"]\n  - [bash, /usr/local/sbin/alcove-provision.sh]"));
@@ -265,7 +286,7 @@ mod tests {
             systemd_user_dir: home.join(".config/systemd/user"),
         };
         let config = crate::config::Config::parse(
-            "[profiles.dev]\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\nguest_workspace = \"/home/alice/my project\"\n",
+            "[profiles.dev]\nworkspace_mode = \"shared\"\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\nguest_workspace = \"/home/alice/my project\"\n",
         )
         .unwrap();
         let (name, profile) = config.select(None).unwrap();
@@ -274,6 +295,56 @@ mod tests {
         assert!(user_data.contains("\"projects\", \"/home/alice/my project\", \"virtiofs\""));
         assert!(user_data.contains("runcmd:\n  - [chown, \"alice:alice\", \"/home/alice\"]\n  - [bash, /usr/local/sbin/alcove-provision.sh]"));
         assert!(user_data.contains("\"ssh-ed25519 AAAATEST test@example # comment\""));
+    }
+
+    #[test]
+    fn readonly_profile_mounts_workspace_read_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "private").unwrap();
+        fs::write(home.join(".ssh/id_ed25519.pub"), "public").unwrap();
+        let paths = crate::paths::Paths {
+            home: home.clone(),
+            config_dir: home.join(".config/alcove"),
+            data_dir: home.join(".local/share/alcove"),
+            runtime_dir: home.join(".run"),
+            systemd_user_dir: home.join(".config/systemd/user"),
+        };
+        let config = crate::config::Config::parse(
+            "[profiles.dev]\nworkspace_mode = \"shared\"\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\nworkspace_readonly = true\n",
+        )
+        .unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        let user_data = render_user_data(&resolved).unwrap();
+        assert!(user_data.contains("\"defaults,nofail,ro,x-systemd.device-timeout=10s\""));
+    }
+
+    #[test]
+    fn seed_mode_omits_virtiofs_mount() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "private").unwrap();
+        fs::write(home.join(".ssh/id_ed25519.pub"), "public").unwrap();
+        let paths = crate::paths::Paths {
+            home: home.clone(),
+            config_dir: home.join(".config/alcove"),
+            data_dir: home.join(".local/share/alcove"),
+            runtime_dir: home.join(".run"),
+            systemd_user_dir: home.join(".config/systemd/user"),
+        };
+        let config = crate::config::Config::parse(
+            "[profiles.dev]\nworkspace_mode = \"seed\"\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\n",
+        )
+        .unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        let user_data = render_user_data(&resolved).unwrap();
+        assert!(!user_data.contains("virtiofs"));
+        assert!(!user_data.contains("mounts:"));
+        assert!(!user_data.contains("git clone"));
     }
 
     #[test]
