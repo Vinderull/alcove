@@ -25,5 +25,4 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
 strip = "symbols"
