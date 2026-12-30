@@ -14,14 +14,16 @@ command -v xorriso
 command -v passt
 command -v curl
 command -v ssh
+command -v tail
+command -v journalctl
 test -x /usr/libexec/virtiofsd
 test -r /dev/kvm && test -w /dev/kvm
 systemctl --user status >/dev/null && echo "systemd user session ok"
 ```
 
 On Fedora-family hosts the packages are typically `qemu-system-x86`,
-`virtiofsd`, `xorriso`, `passt`, and `curl`. The exact package names vary by
-distribution.
+`virtiofsd`, `xorriso`, `passt`, `curl`, `openssh-clients`, `systemd`, and
+`coreutils`. The exact package names vary by distribution.
 
 Landlock is optional. Alcove applies it when available and logs a warning
 instead of refusing to start if Landlock is unavailable or only partially

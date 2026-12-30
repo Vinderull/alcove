@@ -44,7 +44,10 @@ boundaries. In short:
 - A root-owned systemd timer applies Fedora security updates daily
   (`dnf -y upgrade --security`); `alcove update` triggers a full package and
   tooling upgrade through cloud-init.
-- Profile configuration and provisioning recipes are trusted host input.
+ - Profile configuration and provisioning recipes are trusted host input.
+- Host tools invoked by Alcove (`qemu`, `virtiofsd`, `passt`, `xorriso`, `ssh`,
+  `curl`, `systemd`, coreutils) are trusted host executables assumed to be kept
+  patched by the host package manager.
 
 ## In scope
 
