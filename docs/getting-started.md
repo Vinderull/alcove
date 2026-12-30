@@ -91,9 +91,9 @@ Key fields:
 | `ssh_alias` | Optional `~/.ssh/config` host alias. Defaults to `alcove-<profile>`. |
 | `ssh_port` | Loopback port forwarded to guest SSH. Defaults to `2222`. |
 | `cpus`, `ram_mb`, `disk_gib` | QEMU resources and overlay disk size. |
-| `landlock_network` | Default-on Landlock network port restrictions; set `false` to disable. |
-| `allowed_tcp_ports` | TCP destination ports QEMU/virtiofsd may connect to under Landlock (guest egress is via passt). Defaults to `[22, 53, 80, 443]`. |
-| `allowed_udp_ports` | UDP destination ports QEMU/virtiofsd may connect/send to under Landlock (ABI V10; guest egress is via passt). Defaults to `[53, 123]`. |
+| `landlock_network` | Default-on Landlock network port restrictions for QEMU/virtiofsd and passt; set `false` to disable. |
+| `allowed_tcp_ports` | TCP destination ports QEMU/virtiofsd and passt may connect to under Landlock. Defaults to `[22, 53, 80, 443]`. |
+| `allowed_udp_ports` | UDP destination ports QEMU/virtiofsd and passt may connect/send to under Landlock (ABI V10). Defaults to `[53, 123]`. |
 | `passt_binary` | Optional `passt` executable path. Defaults to `passt`. |
 | `guest_user` | Optional guest login name. Defaults to the host username. |
 | `guest_uid` | Optional guest UID. Defaults to the host UID. |

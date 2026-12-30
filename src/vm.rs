@@ -180,6 +180,11 @@ pub fn run(profile: &ResolvedProfile) -> Result<()> {
     prepare_dirs(profile)?;
     cleanup_runtime_files(profile);
 
+    // passt needs to write /proc/<pid>/uid_map while setting up its user
+    // namespace, so it gets only the network Landlock policy; QEMU/virtiofsd
+    // inherit the full filesystem/network/scope policy below.
+    let _passt_network_landlock = crate::landlock::apply_network_only(profile);
+
     let passt_sock = passt_socket_path(profile);
     let passt_forward = format!("127.0.0.1/{0}:22", profile.ssh_port);
     let mut passt_command = Command::new(&profile.passt_binary);
