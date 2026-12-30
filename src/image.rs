@@ -23,7 +23,16 @@ pub fn ensure_base_image(profile: &ResolvedProfile) -> Result<()> {
     let tmp_path = sibling_temp_path(path)?;
     let result = (|| -> Result<()> {
         let output = Command::new("curl")
-            .args(["--fail", "--location", "--silent", "--show-error"])
+            .args([
+                "--fail",
+                "--location",
+                "--silent",
+                "--show-error",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+            ])
             .arg("--output")
             .arg(&tmp_path)
             .arg(&profile.base_image_url)

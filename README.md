@@ -204,9 +204,10 @@ ssh omp-vm
   running in the guest can read or modify files in that directory. Host files
   outside the configured workspace are not mounted.
 - **Host processes:** QEMU and virtiofsd run as the invoking user under a
-  systemd user unit with `PrivateTmp`, `NoNewPrivileges`, `RestrictSUIDSGID`, and
-  `LockPersonality`. No host root, libvirt, TAP devices, or host-wide daemon is
-  required.
+  systemd user unit with `PrivateTmp`, `NoNewPrivileges`, `RestrictSUIDSGID`,
+  `LockPersonality`, kernel tunable/module/control-group/clock protection,
+  `RestrictRealtime`, and restricted address families. No host root, libvirt, TAP
+  devices, or host-wide daemon is required.
 - **Landlock:** applied on a best-effort basis to the QEMU/virtiofsd process
   tree at ABI V10. If Landlock is unavailable or fails setup, `alcove` warns and
   continues without it. When active, virtiofsd uses `--sandbox=none`; otherwise

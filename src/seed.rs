@@ -1,4 +1,6 @@
 use crate::config::ResolvedProfile;
+use crate::paths::escape_fstab_path;
+use crate::recipes::shell_quote;
 use crate::state::write_atomic;
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -21,11 +23,20 @@ pub fn render_user_data(profile: &ResolvedProfile) -> Result<String> {
         );
     }
 
-    let guest_workspace = profile.guest_workspace.display();
-    let tag = &profile.virtiofs_tag;
+    let guest_workspace_raw = profile.guest_workspace.display().to_string();
+    let guest_workspace = shell_quote(&guest_workspace_raw);
+    let tag = shell_quote(&profile.virtiofs_tag);
+    let fstab_entry = shell_quote(&format!(
+        "{} {} virtiofs defaults,nofail,x-systemd.device-timeout=10s 0 0",
+        profile.virtiofs_tag,
+        escape_fstab_path(&guest_workspace_raw)
+    ));
     let runcmd = format!(
-        "mkdir -p {guest_workspace}; grep -q '{tag} {guest_workspace} virtiofs' /etc/fstab || echo '{tag} {guest_workspace} virtiofs defaults,nofail,x-systemd.device-timeout=10s 0 0' >> /etc/fstab; mountpoint -q {guest_workspace} || mount -t virtiofs {tag} {guest_workspace} || true"
+        "mkdir -p {guest_workspace}; grep -Fqx -- {fstab_entry} /etc/fstab || echo {fstab_entry} | tee -a /etc/fstab >/dev/null; mountpoint -q {guest_workspace} || mount -t virtiofs {tag} {guest_workspace} || true"
     );
+    let runcmd_yaml = serde_json::to_string(&runcmd).context("encoding cloud-init runcmd")?;
+    let public_key_yaml =
+        serde_json::to_string(public_key).context("encoding cloud-init SSH key")?;
 
     Ok(format!(
         r#"#cloud-config
@@ -40,7 +51,7 @@ users:
     sudo: "ALL=(ALL) NOPASSWD:ALL"
     lock_passwd: true
     ssh_authorized_keys:
-      - {public_key}
+      - {public_key_yaml}
 ssh_pwauth: false
 disable_root: true
 growpart:
@@ -49,14 +60,14 @@ growpart:
 resize_rootfs: true
 package_update: false
 runcmd:
-  - [sh, -c, "{runcmd}"]
+  - [sh, -c, {runcmd_yaml}]
 "#,
         hostname = profile.name,
         user = profile.guest_user,
         uid = profile.guest_uid,
         gecos = profile.guest_user,
-        public_key = public_key,
-        runcmd = runcmd,
+        public_key_yaml = public_key_yaml,
+        runcmd_yaml = runcmd_yaml,
     ))
 }
 
@@ -170,6 +181,36 @@ mod tests {
         assert!(user_data.contains("users:\n  - name: alice\n    uid: 1000\n"));
         assert!(user_data.contains("ssh-ed25519 AAAATEST test@example"));
         assert!(user_data.contains("/home/alice/demo"));
-        assert!(user_data.contains("mount -t virtiofs projects /home/alice/demo"));
+        assert!(user_data.contains("mount -t virtiofs 'projects' '/home/alice/demo'"));
+    }
+
+    #[test]
+    fn quotes_special_guest_workspace_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "private").unwrap();
+        fs::write(
+            home.join(".ssh/id_ed25519.pub"),
+            "ssh-ed25519 AAAATEST test@example # comment\n",
+        )
+        .unwrap();
+        let paths = crate::paths::Paths {
+            home: home.clone(),
+            config_dir: home.join(".config/alcove"),
+            data_dir: home.join(".local/share/alcove"),
+            runtime_dir: home.join(".run"),
+            systemd_user_dir: home.join(".config/systemd/user"),
+        };
+        let config = crate::config::Config::parse(
+            "[profiles.dev]\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\nguest_workspace = \"/home/alice/my project\"\n",
+        )
+        .unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        let user_data = render_user_data(&resolved).unwrap();
+        assert!(user_data.contains("mkdir -p '/home/alice/my project'"));
+        assert!(user_data.contains("/home/alice/my\\\\040project"));
+        assert!(user_data.contains("\"ssh-ed25519 AAAATEST test@example # comment\""));
     }
 }

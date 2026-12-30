@@ -21,6 +21,7 @@ fn read_paths(profile: &ResolvedProfile) -> Vec<PathBuf> {
         PathBuf::from("/sys"),
         profile.state_dir.clone(),
         profile.base_image_path.clone(),
+        profile.ssh_key.public_key.clone(),
         PathBuf::from("/dev/null"),
         PathBuf::from("/dev/zero"),
         PathBuf::from("/dev/full"),
@@ -47,12 +48,16 @@ fn read_paths(profile: &ResolvedProfile) -> Vec<PathBuf> {
 
 /// Writable directories needed during VM execution.
 fn write_dirs(profile: &ResolvedProfile) -> Vec<PathBuf> {
-    vec![
+    let mut dirs = vec![
         profile.state_dir.clone(),
         profile.runtime_dir.clone(),
         profile.workspace.clone(),
         PathBuf::from("/tmp"),
-    ]
+    ];
+    if let Some(images_dir) = profile.base_image_path.parent() {
+        dirs.push(images_dir.to_path_buf());
+    }
+    dirs
 }
 
 /// Directories that virtiofsd must be able to traverse/open when opening
@@ -76,7 +81,8 @@ fn mountpoint_ancestors(profile: &ResolvedProfile) -> Vec<PathBuf> {
 
 fn apply_inner(profile: &ResolvedProfile) -> Result<RestrictionStatus> {
     let abi = ABI::V10;
-    let read = AccessFs::from_read(abi);
+    let read_dir = AccessFs::from_read(abi);
+    let read_file = AccessFs::from_file(abi);
     let all = AccessFs::from_all(abi);
 
     let mut ruleset = Ruleset::default()
@@ -95,9 +101,10 @@ fn apply_inner(profile: &ResolvedProfile) -> Result<RestrictionStatus> {
             tracing::debug!("landlock: skipping missing path {}", path.display());
             continue;
         }
+        let access = if path.is_dir() { read_dir } else { read_file };
         let fd = PathFd::new(&path).with_context(|| format!("landlock path {}", path.display()))?;
         ruleset = ruleset
-            .add_rule(PathBeneath::new(fd, read))
+            .add_rule(PathBeneath::new(fd, access))
             .with_context(|| format!("landlock read rule {}", path.display()))?;
     }
     for path in write_dirs(profile) {
@@ -153,6 +160,8 @@ fn apply_inner(profile: &ResolvedProfile) -> Result<RestrictionStatus> {
                 .add_rule(NetPort::new(*port, AccessNet::ConnectTcp))
                 .with_context(|| format!("landlock tcp connect rule port {port}"))?;
         }
+        // BestEffort compatibility causes kernels below ABI V10 to skip these
+        // UDP rules while retaining filesystem and TCP restrictions.
         // QEMU's slirp uses ephemeral UDP sockets for guest DNS requests.
         ruleset = ruleset
             .add_rule(NetPort::new(0, AccessNet::BindUdp))
@@ -186,6 +195,16 @@ pub fn apply(profile: &ResolvedProfile) -> bool {
                 false
             }
             _ => {
+                if !status.no_new_privs {
+                    tracing::warn!(
+                        "Landlock no_new_privs was not set; treating ruleset as inactive"
+                    );
+                    return false;
+                }
+                if status.ruleset == RulesetStatus::NotEnforced {
+                    tracing::warn!("Landlock ruleset was not enforced by this kernel");
+                    return false;
+                }
                 if status.ruleset != RulesetStatus::FullyEnforced {
                     tracing::warn!(
                         ruleset = ?status.ruleset,
