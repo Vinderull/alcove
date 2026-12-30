@@ -206,6 +206,7 @@ ssh omp-vm
 - **Host processes:** QEMU and virtiofsd run as the invoking user under a
   systemd user unit with `PrivateTmp`, `NoNewPrivileges`, `RestrictSUIDSGID`,
   `LockPersonality`, kernel tunable/module/control-group/clock protection,
+  `PrivatePIDs=yes` (a private PID namespace hiding unrelated host processes),
   `RestrictRealtime`, and restricted address families. No host root, libvirt, TAP
   devices, or host-wide daemon is required.
 - **Landlock:** applied on a best-effort basis to the QEMU/virtiofsd process
@@ -250,9 +251,13 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting.
   build. VM boot, provisioning, and devcontainer smoke tests require host KVM and
   a systemd user session and are run on the host via
   [`scripts/smoke-test.sh`](scripts/smoke-test.sh).
-- **Landlock:** privilege and network-port hardening in the host process tree is
-  best-effort; a missing or partial Landlock kernel feature logs a warning and
-  continues. UDP port restrictions require ABI V10 support.
+ - **Landlock:** privilege and network-port hardening in the host process tree is
+   best-effort; a missing or partial Landlock kernel feature logs a warning and
+   continues. UDP port restrictions require ABI V10 support.
+- **`/proc` visibility:** the VM service runs in a private PID namespace
+  (`PrivatePIDs=yes`), so QEMU/virtiofsd cannot see unrelated host processes in
+  `/proc`. Processes in the same service namespace remain visible to each other;
+  Landlock retains `/proc` read access needed by QEMU.
 
 ## Harness recipes
 
