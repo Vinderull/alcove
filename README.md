@@ -192,7 +192,8 @@ ssh omp-vm
   non-sudo guest user, rootless Podman, devcontainer CLI, OMP, `AcceptEnv` for
   configured forwarded environment variables, and an executable
   `/usr/local/bin/with-dev`. `alcove update` restarts the VM and runs Fedora
-  package upgrades as root through cloud-init; the guest user has no `sudo`.
+  package upgrades as root through cloud-init; a root systemd timer also runs
+  `dnf -y upgrade --security` daily. The guest user has no `sudo`.
 - **Workspace:** the host workspace directory is shared over virtiofs at the
   configured guest workspace path; host files outside the configured workspace
   are not mounted into the guest.
@@ -258,7 +259,7 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting.
   build. VM boot, provisioning, and devcontainer smoke tests require host KVM and
   a systemd user session and are run on the host via
   [`scripts/smoke-test.sh`](scripts/smoke-test.sh).
- - **Landlock:** privilege and network-port hardening in the host process tree is
+- **Landlock:** privilege and network-port hardening in the host process tree is
    best-effort; a missing or partial Landlock kernel feature logs a warning and
    continues. UDP port restrictions require ABI V10 support.
 - **`/proc` visibility:** the VM service runs in a private PID namespace

@@ -125,6 +125,8 @@ On the first run Alcove:
 Cloud-init root provisioning upgrades Fedora packages and installs:
 
 - the non-sudo guest user (`wheel` removed, locked password, no `sudo` package)
+- a root-owned daily `alcove-security-updates.timer` running
+  `dnf -y upgrade --security`
 - rootless Podman and subuid/subgid mappings
 - the devcontainer CLI
 - the configured harness (OMP or hax) from a pinned GitHub release with
@@ -303,17 +305,21 @@ Common issues:
 - **`Host key verification failed`** - the guest was recreated with a new host
   key. Remove the old entry from the profile's `known_hosts` (or delete the
   file) and reconnect; the next connection accepts the new key.
-- **Workspace is not mounted** - confirm `workspace` exists on the host and
-  inspect the guest console. The guest mount path defaults to
-  `/home/<guest_user>/<workspace basename>`.
+ - **Workspace is not mounted** - confirm `workspace` exists on the host and
+   inspect the guest console. The guest mount path defaults to
+   `/home/<guest_user>/<workspace basename>`.
 - **Provisioning fails** - inspect `alcove logs` and `alcove console`, verify the
-  guest has network access and that `curl`/GitHub/Fedora repositories are
-  reachable; `alcove update` restarts the VM to rerun cloud-init provisioning.
-  The guest user intentionally has no `sudo`; use host-side `alcove update`
-  instead.
+   guest has network access and that `curl`/GitHub/Fedora repositories are
+   reachable; `alcove update` restarts the VM to rerun cloud-init provisioning.
+   The guest user intentionally has no `sudo`; use host-side `alcove update`
+   instead.
 - **Fedora updates** - `alcove update` runs `dnf upgrade` as root during
-  cloud-init provisioning and reinstalls the pinned tooling. A newly installed
-  kernel becomes active on the next `alcove restart` or `alcove down && alcove up`.
+   cloud-init provisioning and reinstalls the pinned tooling. A newly installed
+   kernel becomes active on the next `alcove restart` or `alcove down && alcove up`.
+- **Automatic security updates** - the guest runs `dnf -y upgrade --security`
+  daily via `alcove-security-updates.timer` as root; `alcove update` remains
+  the full package/tooling upgrade path. Kernel updates install automatically
+  but are booted on the next restart.
 - **Landlock warning** - the VM continues without Landlock or with partial
   enforcement; this is intentional best-effort hardening.
 - **Network connections fail on a custom port** - Landlock network rules are
