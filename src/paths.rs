@@ -168,21 +168,19 @@ pub fn validate_state_dir(home: &Path, state_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Escape a path for the whitespace-delimited fstab field format.
-pub fn escape_fstab_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for ch in path.chars() {
-        match ch {
-            '\\' => out.push_str("\\134"),
-            ' ' => out.push_str("\\040"),
-            '\t' => out.push_str("\\011"),
-            '\n' => out.push_str("\\012"),
-            '\r' => out.push_str("\\015"),
-            '#' => out.push_str("\\043"),
-            _ => out.push(ch),
-        }
+/// Validate a host path that will be converted to a string for QEMU, SSH,
+/// systemd, cloud-init, or shell script generation.
+pub fn validate_text_path(path: &Path, field: &str) -> Result<()> {
+    let value = path
+        .to_str()
+        .with_context(|| format!("{field} must be valid UTF-8: {}", path.display()))?;
+    if value.chars().any(char::is_control) {
+        bail!(
+            "{field} must not contain control characters: {}",
+            path.display()
+        );
     }
-    out
+    Ok(())
 }
 
 /// Guest workspace is a path inside the guest; require absolute, no `..`, not root.
@@ -192,6 +190,15 @@ pub fn validate_guest_path(path: &Path) -> Result<()> {
         || path.components().any(|c| matches!(c, Component::ParentDir))
     {
         bail!("invalid guest path: {}", path.display());
+    }
+    let value = path
+        .to_str()
+        .with_context(|| format!("guest path must be valid UTF-8: {}", path.display()))?;
+    if value.chars().any(char::is_control) {
+        bail!(
+            "guest path must not contain control characters: {}",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -252,10 +259,12 @@ mod tests {
     }
 
     #[test]
-    fn escapes_fstab_paths() {
-        assert_eq!(
-            escape_fstab_path("/home/a b#c\\d"),
-            "/home/a\\040b\\043c\\134d"
-        );
+    fn rejects_non_utf8_and_control_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let non_utf8 = PathBuf::from(OsString::from_vec(vec![b'/', 0xff]));
+        assert!(validate_text_path(&non_utf8, "test").is_err());
+        assert!(validate_guest_path(Path::new("/home/alice/bad\npath")).is_err());
+        assert!(validate_text_path(Path::new("/home/alice/bad\npath"), "test").is_err());
     }
 }
