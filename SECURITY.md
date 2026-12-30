@@ -32,6 +32,9 @@ boundaries. In short:
   scopes.
 - Environment variables listed in `forward_env` are forwarded over SSH to the
   guest and are readable by workloads there.
+- The guest account is non-root with no password, no `wheel` membership, and no
+  `sudo` binary; root SSH and password authentication are disabled. Guest
+  provisioning runs as root from cloud-init at boot, not through the guest user.
 - Profile configuration and provisioning recipes are trusted host input.
 
 ## In scope

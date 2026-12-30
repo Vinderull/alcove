@@ -1,9 +1,12 @@
 use crate::config::ResolvedProfile;
+use crate::provision;
 use crate::state::write_atomic;
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Render cloud-init user-data for a profile.
 pub fn render_user_data(profile: &ResolvedProfile) -> Result<String> {
@@ -38,6 +41,9 @@ pub fn render_user_data(profile: &ResolvedProfile) -> Result<String> {
     let guest_owner_yaml =
         serde_json::to_string(&format!("{}:{}", profile.guest_user, profile.guest_user))
             .context("encoding cloud-init guest owner")?;
+    let provision_script = provision::render_provision_script(profile)?;
+    let provision_script_yaml =
+        serde_json::to_string(&provision_script).context("encoding cloud-init provision script")?;
 
     Ok(format!(
         r#"#cloud-config
@@ -48,12 +54,11 @@ users:
     uid: {uid}
     gecos: {gecos}
     shell: /bin/bash
-    groups: [wheel]
-    sudo: "ALL=(ALL) NOPASSWD:ALL"
     lock_passwd: true
     ssh_authorized_keys:
       - {public_key_yaml}
 ssh_pwauth: false
+ssh_deletekeys: false
 disable_root: true
 growpart:
   mode: auto
@@ -62,8 +67,14 @@ resize_rootfs: true
 package_update: false
 mounts:
   - [{tag_yaml}, {guest_workspace_yaml}, "virtiofs", "defaults,nofail,x-systemd.device-timeout=10s", "0", "0"]
+write_files:
+  - path: /usr/local/sbin/alcove-provision.sh
+    owner: root:root
+    permissions: '0755'
+    content: {provision_script_yaml}
 runcmd:
   - [chown, {guest_owner_yaml}, {guest_home_yaml}]
+  - [bash, /usr/local/sbin/alcove-provision.sh]
 "#,
         hostname = profile.name,
         user = profile.guest_user,
@@ -74,14 +85,51 @@ runcmd:
         guest_workspace_yaml = guest_workspace_yaml,
         guest_owner_yaml = guest_owner_yaml,
         guest_home_yaml = guest_home_yaml,
+        provision_script_yaml = provision_script_yaml,
     ))
 }
 
-pub fn render_meta_data(profile: &ResolvedProfile) -> String {
+/// Return a stable cloud-init instance ID derived from the seed contents and
+/// the explicit reprovision revision.
+pub fn render_meta_data(profile: &ResolvedProfile, user_data: &str, revision: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(user_data.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(revision.as_bytes());
+    let digest = hasher.finalize();
+    let mut hash = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        use std::fmt::Write;
+        let _ = write!(&mut hash, "{byte:02x}");
+    }
     format!(
-        "instance-id: alcove-{name}-1\nlocal-hostname: {name}\n",
+        "instance-id: alcove-{name}-{hash}\nlocal-hostname: {name}\n",
         name = profile.name
     )
+}
+
+pub fn revision_path(profile: &ResolvedProfile) -> std::path::PathBuf {
+    profile.state_dir.join("cloud-init-revision")
+}
+
+pub fn read_revision(profile: &ResolvedProfile) -> Result<String> {
+    match fs::read_to_string(revision_path(profile)) {
+        Ok(value) => Ok(value),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => {
+            Err(err).with_context(|| format!("reading {}", revision_path(profile).display()))
+        }
+    }
+}
+
+/// Force cloud-init to rerun profile provisioning on the next boot.
+pub fn bump_revision(profile: &ResolvedProfile) -> Result<()> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let value = format!("{}-{nanos}\n", std::process::id());
+    write_atomic(&revision_path(profile), value.as_bytes(), Some(0o600))
 }
 
 /// Ensure user-data, meta-data, and the NoCloud seed ISO exist.
@@ -90,7 +138,8 @@ pub fn ensure_seed(profile: &ResolvedProfile) -> Result<()> {
         .with_context(|| format!("creating {}", profile.state_dir.display()))?;
 
     let user_data = render_user_data(profile)?;
-    let meta_data = render_meta_data(profile);
+    let revision = read_revision(profile)?;
+    let meta_data = render_meta_data(profile, &user_data, &revision);
     write_if_changed(&profile.user_data_path, user_data.as_bytes(), 0o600)?;
     write_if_changed(&profile.meta_data_path, meta_data.as_bytes(), 0o600)?;
 
@@ -181,13 +230,20 @@ mod tests {
         .unwrap();
         let (name, profile) = config.select(None).unwrap();
         let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
-        let meta = render_meta_data(&resolved);
-        assert!(meta.contains("instance-id: alcove-dev-1"));
         let user_data = render_user_data(&resolved).unwrap();
+        let meta = render_meta_data(&resolved, &user_data, "");
+        assert!(meta.starts_with("instance-id: alcove-dev-"));
+        assert_ne!(meta, render_meta_data(&resolved, &user_data, "rev-2"));
+        assert_eq!(meta, render_meta_data(&resolved, &user_data, ""));
         assert!(user_data.contains("users:\n  - name: alice\n    uid: 1000\n"));
+        assert!(!user_data.contains("sudo:"));
+        assert!(!user_data.contains("groups: [wheel]"));
         assert!(user_data.contains("ssh-ed25519 AAAATEST test@example"));
         assert!(user_data.contains("\"projects\", \"/home/alice/demo\", \"virtiofs\""));
-        assert!(user_data.contains("runcmd:\n  - [chown, \"alice:alice\", \"/home/alice\"]"));
+        assert!(user_data.contains("ssh_deletekeys: false"));
+        assert!(user_data.contains("write_files:\n  - path: /usr/local/sbin/alcove-provision.sh"));
+        assert!(user_data.contains("runcmd:\n  - [chown, \"alice:alice\", \"/home/alice\"]\n  - [bash, /usr/local/sbin/alcove-provision.sh]"));
+        assert!(user_data.contains("rpm -e --nodeps sudo"));
     }
 
     #[test]
@@ -216,7 +272,34 @@ mod tests {
         let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
         let user_data = render_user_data(&resolved).unwrap();
         assert!(user_data.contains("\"projects\", \"/home/alice/my project\", \"virtiofs\""));
-        assert!(user_data.contains("runcmd:\n  - [chown, \"alice:alice\", \"/home/alice\"]"));
+        assert!(user_data.contains("runcmd:\n  - [chown, \"alice:alice\", \"/home/alice\"]\n  - [bash, /usr/local/sbin/alcove-provision.sh]"));
         assert!(user_data.contains("\"ssh-ed25519 AAAATEST test@example # comment\""));
+    }
+
+    #[test]
+    fn bump_revision_changes_instance_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "private").unwrap();
+        fs::write(home.join(".ssh/id_ed25519.pub"), "public").unwrap();
+        let paths = crate::paths::Paths {
+            home: home.clone(),
+            config_dir: home.join(".config/alcove"),
+            data_dir: home.join(".local/share/alcove"),
+            runtime_dir: home.join(".run"),
+            systemd_user_dir: home.join(".config/systemd/user"),
+        };
+        let config = crate::config::Config::parse(
+            "[profiles.dev]\nworkspace = \"~/projects/demo\"\nguest_user = \"alice\"\nguest_uid = 1000\n",
+        )
+        .unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        let user_data = render_user_data(&resolved).unwrap();
+        let first = render_meta_data(&resolved, &user_data, &read_revision(&resolved).unwrap());
+        bump_revision(&resolved).unwrap();
+        let second = render_meta_data(&resolved, &user_data, &read_revision(&resolved).unwrap());
+        assert_ne!(first, second);
     }
 }

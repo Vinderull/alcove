@@ -3,6 +3,7 @@ use crate::config::{Config, ResolvedProfile};
 use crate::paths::Paths;
 use crate::provision;
 use crate::qmp::QmpClient;
+use crate::seed;
 use crate::ssh;
 use crate::state::StateLock;
 use crate::systemd;
@@ -47,7 +48,7 @@ pub fn run() -> Result<()> {
         }
         Command::Logs { follow } => cmd_logs(&resolved, *follow),
         Command::Console { follow } => cmd_console(&resolved, *follow),
-        Command::Provision | Command::Update => cmd_provision(&resolved),
+        Command::Provision | Command::Update => cmd_provision(&resolved, &paths),
         Command::Enable => cmd_enable(&resolved, &paths),
         Command::Disable => cmd_disable(&resolved, &paths),
         Command::Destroy { yes } => cmd_destroy(&resolved, &paths, *yes),
@@ -82,8 +83,13 @@ fn cmd_up(profile: &ResolvedProfile, paths: &Paths) -> Result<()> {
         bail!("SSH did not become ready for profile '{}'", profile.name);
     }
     if !provision::is_provisioned(profile).unwrap_or(false) {
-        println!("Guest tooling is incomplete; provisioning...");
-        provision::provision(profile)?;
+        println!("Waiting for cloud-init provisioning...");
+        provision::wait_provisioned(profile, Duration::from_secs(600))?;
+        if !provision::is_provisioned(profile).unwrap_or(false) {
+            bail!(
+                "cloud-init finished, but the guest tooling check failed; run `alcove ssh` and `alcove logs`"
+            );
+        }
     }
     print_connection_info(profile);
     Ok(())
@@ -103,23 +109,14 @@ fn cmd_down(profile: &ResolvedProfile) -> Result<()> {
             Err(err) => tracing::warn!("QMP connection failed: {err:#}"),
         }
     }
-    if !powerdown_sent && ssh::is_ready(profile) {
-        let _ = ssh::run_output(
-            profile,
-            &[
-                "sudo".to_string(),
-                "systemctl".to_string(),
-                "poweroff".to_string(),
-            ],
-        );
-    }
-
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(20) {
-        if !systemd::is_active(&unit)? {
-            break;
+    if powerdown_sent {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
+            if !systemd::is_active(&unit)? {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
-        std::thread::sleep(Duration::from_millis(250));
     }
     systemd::stop(&unit)?;
     systemd::reset_failed(&unit);
@@ -276,13 +273,13 @@ fn cmd_destroy(profile: &ResolvedProfile, paths: &Paths, yes: bool) -> Result<()
     Ok(())
 }
 
-fn cmd_provision(profile: &ResolvedProfile) -> Result<()> {
-    if !ssh::is_ready(profile) {
-        bail!("VM is not running or SSH is not ready; run `alcove up` first");
+fn cmd_provision(profile: &ResolvedProfile, paths: &Paths) -> Result<()> {
+    if systemd::is_active(&profile.unit_name())? {
+        println!("Restarting VM to rerun cloud-init provisioning...");
+        cmd_down(profile)?;
     }
-    provision::provision(profile)?;
-    println!("provision: done");
-    Ok(())
+    seed::bump_revision(profile)?;
+    cmd_up(profile, paths)
 }
 
 fn print_connection_info(profile: &ResolvedProfile) {

@@ -53,7 +53,7 @@ target/debug/alcove --help
 
 ## 3. Prepare an SSH key
 
-Alcove uses a host SSH key to provision and connect to each VM. It checks for
+Alcove uses a host SSH key to connect to each VM. It checks for
 `~/.ssh/id_ed25519`, `~/.ssh/id_ecdsa`, and `~/.ssh/id_rsa` in that order.
 
 If none exists:
@@ -117,20 +117,23 @@ On the first run Alcove:
 2. Downloads the Fedora Cloud base image into
    `~/.local/share/alcove/images/` and verifies its SHA-256.
 3. Creates the qcow2 overlay and cloud-init NoCloud seed in
-   `~/.local/share/alcove/profiles/<profile>/`; cloud-init creates the guest
-   user and declarative virtiofs workspace mount.
-4. Starts `alcove@<profile>.service`, waits for SSH, and waits for cloud-init.
-5. Auto-provisions the guest if the configured harness, `devcontainer`, or
-   `podman` is missing.
+   `~/.local/share/alcove/profiles/<profile>/`, including the guest user,
+   declarative virtiofs workspace mount, and root provisioning script.
+4. Starts `alcove@<profile>.service`; cloud-init applies the seed on first boot.
+5. Waits for SSH and for cloud-init provisioning to complete.
 
-Provisioning installs:
+Cloud-init root provisioning installs:
 
+- the non-sudo guest user (`wheel` removed, locked password, no `sudo` package)
 - rootless Podman and subuid/subgid mappings
 - the devcontainer CLI
 - the configured harness (OMP or hax) from a pinned GitHub release with
   checksum verification
 - sshd `AcceptEnv` entries for configured forwarded environment variables
 - `/usr/local/bin/with-dev`
+
+The guest user cannot use `sudo`; host operations never provision through the
+guest user.
 
 When finished, `alcove up` prints SSH and VS Code connection details.
 
@@ -156,9 +159,10 @@ alcove ssh -- omp --version
 
 OMP is installed in the guest at `~/.local/bin/omp`, owned by the guest user,
 so its built-in `omp update` can replace the binary. `alcove provision`/`update`
-reinstalls the profile's pinned `harness_version` and overwrites a self-updated
-binary; use `alcove update` when you want the pinned version, or `omp update`
-inside the guest when you want OMP's latest release.
+restarts the VM and reruns cloud-init to reapply the profile's pinned
+`harness_version`, overwriting a self-updated binary; use `alcove update` when
+you want the pinned version, or `omp update` inside the guest when you want
+OMP's latest release.
 
 hax is installed at `~/.local/bin/hax` from its static Linux release archive.
 Its config lives in `~/.config/hax/config.json` and state/auth/sessions in
@@ -223,13 +227,13 @@ are not mounted into the guest.
 ```sh
 alcove status          # unit state, SSH readiness, guest hostname/uptime
 alcove ssh             # interactive guest shell
-alcove up              # start/restart after a stop; waits for SSH
+alcove up              # start/restart after a stop; waits for SSH and cloud-init
 alcove down            # graceful poweroff, then stop the systemd unit
 alcove restart         # down + up
 alcove logs            # recent unit journal and guest console
 alcove logs -f         # follow the guest console
 alcove console         # show serial console tail
-alcove provision       # install/update Podman, devcontainer CLI, configured harness
+alcove provision       # restart VM and rerun cloud-init provisioning
 alcove update          # alias for provision
 alcove enable          # start the profile at user login
 alcove disable         # disable login auto-start
@@ -302,9 +306,11 @@ Common issues:
 - **Workspace is not mounted** - confirm `workspace` exists on the host and
   inspect the guest console. The guest mount path defaults to
   `/home/<guest_user>/<workspace basename>`.
-- **Provisioning fails** - verify the guest has network access and that
-  `curl`/GitHub/Fedora repositories are reachable; rerun
-  `alcove provision`.
+- **Provisioning fails** - inspect `alcove logs` and `alcove console`, verify the
+  guest has network access and that `curl`/GitHub/Fedora repositories are
+  reachable; `alcove update` restarts the VM to rerun cloud-init provisioning.
+  The guest user intentionally has no `sudo`; use host-side `alcove update`
+  instead.
 - **Landlock warning** - the VM continues without Landlock or with partial
   enforcement; this is intentional best-effort hardening.
 - **Network connections fail on a custom port** - Landlock network rules are
