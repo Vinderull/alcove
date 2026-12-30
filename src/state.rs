@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, anyhow};
-use fs2::FileExt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use tempfile::NamedTempFile;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Exclusive advisory lock for a profile's lifecycle operations.
 pub struct StateLock {
@@ -25,12 +27,14 @@ impl StateLock {
             .truncate(false)
             .open(path)
             .with_context(|| format!("opening lock file {}", path.display()))?;
-        file.try_lock_exclusive().map_err(|err| {
-            anyhow!(
-                "another alcove operation holds the lock {}: {err}",
-                path.display()
-            )
-        })?;
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result != 0 {
+            return Err(anyhow!(
+                "another alcove operation holds the lock {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
         Ok(Self {
             file,
             path: path.to_path_buf(),
@@ -44,8 +48,28 @@ impl StateLock {
 
 impl Drop for StateLock {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
     }
+}
+
+/// Return a unique temporary path next to the target path, on the same
+/// filesystem so rename is atomic.
+pub fn sibling_temp_path(path: &Path) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("path has no parent: {}", path.display()))?;
+    let name = path
+        .file_name()
+        .with_context(|| format!("path has no file name: {}", path.display()))?;
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    Ok(parent.join(format!(
+        ".{}.tmp.{}.{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        counter
+    )))
 }
 
 /// Write a file atomically in the target directory with optional Unix mode.
@@ -55,22 +79,29 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> Result<(
         .with_context(|| format!("path has no parent: {}", path.display()))?;
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
 
-    let mut tmp = NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating temporary file in {}", parent.display()))?;
-    tmp.write_all(contents)
-        .with_context(|| format!("writing {}", path.display()))?;
-    tmp.as_file()
-        .sync_all()
-        .with_context(|| format!("syncing {}", path.display()))?;
-    if let Some(mode) = mode {
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(mode))
-            .with_context(|| format!("setting mode on {}", path.display()))?;
+    let tmp_path = sibling_temp_path(path)?;
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| format!("creating temporary file {}", tmp_path.display()))?;
+        file.write_all(contents)
+            .with_context(|| format!("writing {}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing {}", path.display()))?;
+        if let Some(mode) = mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .with_context(|| format!("setting mode on {}", path.display()))?;
+        }
+        drop(file);
+        fs::rename(&tmp_path, path).with_context(|| format!("persisting {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    tmp.persist(path)
-        .map_err(|err| err.error)
-        .with_context(|| format!("persisting {}", path.display()))?;
-    Ok(())
+    result
 }
 
 #[cfg(test)]

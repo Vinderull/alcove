@@ -2,21 +2,20 @@
 name = "alcove"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
 description = "User-space, profile-based QEMU VMs for coding agents and devcontainers"
 license = "Apache-2.0"
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive", "env"] }
-fs2 = "0.4"
-hex = "0.4"
-sha2 = "0.10"
+clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
+sha2 = "0.11"
 libc = "0.2"
 landlock = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tempfile = "3"
-toml = "0.8"
+toml = "1.2"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
+
+[dev-dependencies]
+tempfile = "3"
