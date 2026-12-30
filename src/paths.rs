@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::env;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 /// Root directories used by alcove on the host.
@@ -98,6 +100,41 @@ fn absolute_path(home: &Path, path: &Path) -> Result<PathBuf> {
     expand_user_path(home, path)
 }
 
+/// Resolve symlinks in existing components while preserving a not-yet-created
+/// tail. Rejects dangling symlinks instead of silently treating them as absent.
+pub fn canonicalize_path(path: &Path) -> Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        match fs::canonicalize(&current) {
+            Ok(mut resolved) => {
+                for component in missing.iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if let Ok(metadata) = fs::symlink_metadata(&current)
+                    && metadata.file_type().is_symlink()
+                {
+                    bail!("dangling symlink: {}", current.display());
+                }
+                let name = current
+                    .file_name()
+                    .with_context(|| format!("path has no component: {}", current.display()))?;
+                missing.push(name.to_os_string());
+                current = current
+                    .parent()
+                    .with_context(|| format!("path has no parent: {}", current.display()))?
+                    .to_path_buf();
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("canonicalizing {}", current.display()));
+            }
+        }
+    }
+}
+
 fn clean_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -129,6 +166,23 @@ pub fn validate_state_dir(home: &Path, state_dir: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Escape a path for the whitespace-delimited fstab field format.
+pub fn escape_fstab_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            '\\' => out.push_str("\\134"),
+            ' ' => out.push_str("\\040"),
+            '\t' => out.push_str("\\011"),
+            '\n' => out.push_str("\\012"),
+            '\r' => out.push_str("\\015"),
+            '#' => out.push_str("\\043"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Guest workspace is a path inside the guest; require absolute, no `..`, not root.
@@ -179,5 +233,29 @@ mod tests {
         assert!(validate_guest_path(Path::new("relative")).is_err());
         assert!(validate_guest_path(Path::new("/")).is_err());
         assert!(validate_guest_path(Path::new("/home/../etc")).is_err());
+    }
+
+    #[test]
+    fn canonicalizes_symlinks_and_preserves_missing_tail() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("real");
+        fs::create_dir_all(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            canonicalize_path(&link.join("future/state")).unwrap(),
+            fs::canonicalize(&target).unwrap().join("future/state")
+        );
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+        assert!(canonicalize_path(&dangling).is_err());
+    }
+
+    #[test]
+    fn escapes_fstab_paths() {
+        assert_eq!(
+            escape_fstab_path("/home/a b#c\\d"),
+            "/home/a\\040b\\043c\\134d"
+        );
     }
 }

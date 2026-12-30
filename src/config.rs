@@ -1,6 +1,7 @@
 use crate::harness::Harness;
 use crate::paths::{
-    Paths, expand_user_path, validate_guest_path, validate_state_dir, validate_workspace,
+    Paths, canonicalize_path, expand_user_path, validate_guest_path, validate_state_dir,
+    validate_workspace,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -200,8 +201,9 @@ impl ResolvedProfile {
             .workspace
             .as_ref()
             .with_context(|| format!("profile '{name}' is missing workspace"))?;
-        let workspace = expand_user_path(&paths.home, workspace)?;
-        validate_workspace(&paths.home, &workspace)?;
+        let home_canonical = canonicalize_path(&paths.home)?;
+        let workspace = canonicalize_path(&expand_user_path(&paths.home, workspace)?)?;
+        validate_workspace(&home_canonical, &workspace)?;
 
         let guest_user = match &profile.guest_user {
             Some(user) => user.clone(),
@@ -225,7 +227,8 @@ impl ResolvedProfile {
             Some(path) => expand_user_path(&paths.home, path)?,
             None => paths.profiles_state_dir().join(name),
         };
-        validate_state_dir(&paths.home, &state_dir)?;
+        let state_dir = canonicalize_path(&state_dir)?;
+        validate_state_dir(&home_canonical, &state_dir)?;
         if state_dir == workspace
             || state_dir.starts_with(&workspace)
             || workspace.starts_with(&state_dir)
@@ -298,6 +301,16 @@ impl ResolvedProfile {
         let qemu_pidfile_path = runtime_dir.join("qemu.pid");
         let known_hosts_path = state_dir.join("known_hosts");
         let lock_file_path = state_dir.join(".lock");
+        for (field, path) in [
+            ("disk_path", &disk_path),
+            ("seed_iso_path", &seed_iso_path),
+            ("console_log_path", &console_log_path),
+            ("qmp_sock_path", &qmp_sock_path),
+            ("virtiofs_sock_path", &virtiofs_sock_path),
+            ("qemu_pidfile_path", &qemu_pidfile_path),
+        ] {
+            validate_qemu_path(path, field, name)?;
+        }
 
         Ok(Self {
             name: name.to_string(),
@@ -451,6 +464,17 @@ fn validate_tag(tag: &str, profile: &str) -> Result<()> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
         bail!("profile '{profile}': virtiofs_tag must match [A-Za-z0-9._-]+");
+    }
+    Ok(())
+}
+
+fn validate_qemu_path(path: &Path, field: &str, profile: &str) -> Result<()> {
+    let value = path.to_string_lossy();
+    if value.chars().any(|c| matches!(c, ',' | '\n' | '\r' | '\0')) {
+        bail!(
+            "profile '{profile}': {field} contains a character unsupported by QEMU option syntax: {}",
+            path.display()
+        );
     }
     Ok(())
 }

@@ -32,6 +32,12 @@ NoNewPrivileges=yes\n\
 UMask=0077\n\
 LockPersonality=yes\n\
 RestrictSUIDSGID=yes\n\
+ProtectKernelTunables=yes\n\
+ProtectKernelModules=yes\n\
+ProtectControlGroups=yes\n\
+ProtectClock=yes\n\
+RestrictRealtime=yes\n\
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n\
 SystemCallArchitectures=native\n\
 \n\
 [Install]\n\
@@ -131,5 +137,6 @@ mod tests {
         assert!(unit.contains("KillMode=control-group"));
         let home_unit = render_unit_exec("%h/.local/bin/alcove");
         assert!(home_unit.contains("ExecStart=%h/.local/bin/alcove run --profile %i"));
+        assert!(home_unit.contains("ProtectKernelTunables=yes"));
     }
 }

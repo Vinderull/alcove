@@ -1,4 +1,5 @@
 use crate::config::ResolvedProfile;
+use crate::paths::escape_fstab_path;
 use crate::recipes::{self, shell_quote};
 use crate::ssh;
 use anyhow::{Context, Result, bail};
@@ -33,8 +34,14 @@ pub fn provision(profile: &ResolvedProfile) -> Result<()> {
 
 pub fn render_provision_script(profile: &ResolvedProfile) -> Result<String> {
     let user = shell_quote(&profile.guest_user);
-    let guest_workspace = shell_quote(&profile.guest_workspace.display().to_string());
+    let guest_workspace_raw = profile.guest_workspace.display().to_string();
+    let guest_workspace = shell_quote(&guest_workspace_raw);
     let virtiofs_tag = shell_quote(&profile.virtiofs_tag);
+    let fstab_entry = shell_quote(&format!(
+        "{} {} virtiofs defaults,nofail,x-systemd.device-timeout=10s 0 0",
+        profile.virtiofs_tag,
+        escape_fstab_path(&guest_workspace_raw)
+    ));
     let accept_env = profile
         .forward_env
         .iter()
@@ -87,7 +94,7 @@ sudo systemctl reload sshd
 # Workspace virtiofs mount (cloud-init normally does this first).
 if ! mountpoint -q {guest_workspace}; then
   sudo mkdir -p {guest_workspace}
-  grep -q "{virtiofs_tag_plain} {guest_workspace_plain} virtiofs" /etc/fstab || echo "{virtiofs_tag_plain} {guest_workspace_plain} virtiofs defaults,nofail,x-systemd.device-timeout=10s 0 0" | sudo tee -a /etc/fstab >/dev/null
+  grep -Fqx -- {fstab_entry} /etc/fstab || echo {fstab_entry} | sudo tee -a /etc/fstab >/dev/null
   sudo mount -t virtiofs {virtiofs_tag} {guest_workspace} || true
 fi
 
@@ -119,9 +126,8 @@ echo "provision: done"
         extra_packages = extra_packages,
         accept_env_quoted = shell_quote(&accept_env),
         guest_workspace = guest_workspace,
-        guest_workspace_plain = profile.guest_workspace.display(),
+        fstab_entry = fstab_entry,
         virtiofs_tag = virtiofs_tag,
-        virtiofs_tag_plain = profile.virtiofs_tag,
     ))
 }
 

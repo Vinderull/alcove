@@ -11,15 +11,27 @@ use std::time::{Duration, Instant};
 
 const KVM_DEVICE: &str = "/dev/kvm";
 
-pub fn prepare(profile: &ResolvedProfile) -> Result<()> {
+pub fn prepare_dirs(profile: &ResolvedProfile) -> Result<()> {
     check_prereqs(profile)?;
     ensure_private_dir(&profile.state_dir)?;
     ensure_private_dir(&profile.runtime_dir)?;
     ensure_private_dir(&profile.logs_dir)?;
+    if let Some(images_dir) = profile.base_image_path.parent() {
+        ensure_private_dir(images_dir)?;
+    }
+    Ok(())
+}
+
+pub fn prepare_files(profile: &ResolvedProfile) -> Result<()> {
     ensure_base_image(profile)?;
     ensure_overlay(profile)?;
     ensure_seed(profile)?;
     Ok(())
+}
+
+pub fn prepare(profile: &ResolvedProfile) -> Result<()> {
+    prepare_dirs(profile)?;
+    prepare_files(profile)
 }
 
 pub fn check_prereqs(profile: &ResolvedProfile) -> Result<()> {
@@ -27,6 +39,9 @@ pub fn check_prereqs(profile: &ResolvedProfile) -> Result<()> {
     require_binary(&profile.qemu_img_binary)?;
     require_binary(&profile.virtiofsd_binary)?;
     require_binary(&profile.xorriso_binary)?;
+    for binary in ["curl", "ssh", "systemctl", "tail", "journalctl"] {
+        require_binary(binary)?;
+    }
     if !Path::new(KVM_DEVICE).exists() {
         bail!("{KVM_DEVICE} not found; KVM is required");
     }
@@ -163,9 +178,10 @@ impl Drop for ChildGuard {
 
 /// Run virtiofsd and QEMU in the foreground until QEMU exits.
 pub fn run(profile: &ResolvedProfile) -> Result<()> {
-    prepare(profile)?;
+    prepare_dirs(profile)?;
     cleanup_runtime_files(profile);
     let landlock_active = crate::landlock::apply(profile);
+    prepare_files(profile)?;
 
     let _ = File::create(&profile.console_log_path)
         .with_context(|| format!("truncating {}", profile.console_log_path.display()))?;

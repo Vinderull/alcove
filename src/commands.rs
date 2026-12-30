@@ -93,11 +93,17 @@ fn cmd_down(profile: &ResolvedProfile) -> Result<()> {
     let _lock = StateLock::acquire(&profile.lock_file_path)?;
     let unit = profile.unit_name();
 
-    if profile.qmp_sock_path.exists()
-        && let Ok(mut qmp) = QmpClient::connect(&profile.qmp_sock_path)
-    {
-        let _ = qmp.system_powerdown();
-    } else if ssh::is_ready(profile) {
+    let mut powerdown_sent = false;
+    if profile.qmp_sock_path.exists() {
+        match QmpClient::connect(&profile.qmp_sock_path) {
+            Ok(mut qmp) => match qmp.system_powerdown() {
+                Ok(()) => powerdown_sent = true,
+                Err(err) => tracing::warn!("QMP system_powerdown failed: {err:#}"),
+            },
+            Err(err) => tracing::warn!("QMP connection failed: {err:#}"),
+        }
+    }
+    if !powerdown_sent && ssh::is_ready(profile) {
         let _ = ssh::run_output(
             profile,
             &[
