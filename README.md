@@ -149,6 +149,10 @@ unit tests with the pinned Rust image and musl target. A devcontainer does not
 have host KVM/systemd user access, so full VM boot/provisioning smoke tests must
 run on the host outside the container.
 
+CI runs the same checks through `.github/workflows/ci.yml` using
+`devcontainers/ci` and the recipes in `Justfile` (`just ci-test`, `just ci-lint`,
+`just ci-musl`, or `just ci`).
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
