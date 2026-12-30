@@ -1,13 +1,12 @@
 use crate::config::ResolvedProfile;
-use crate::state::write_atomic;
+use crate::state::{sibling_temp_path, write_atomic};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
-use tempfile::Builder;
 
 /// Ensure the shared base image exists and matches its pinned SHA-256.
 pub fn ensure_base_image(profile: &ResolvedProfile) -> Result<()> {
@@ -21,37 +20,39 @@ pub fn ensure_base_image(profile: &ResolvedProfile) -> Result<()> {
         .parent()
         .with_context(|| format!("base image path has no parent: {}", path.display()))?;
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let tmp = Builder::new()
-        .prefix(".base-image-")
-        .suffix(".tmp")
-        .tempfile_in(parent)
-        .with_context(|| format!("creating temporary image in {}", parent.display()))?;
-
-    let output = Command::new("curl")
-        .args(["--fail", "--location", "--silent", "--show-error"])
-        .arg("--output")
-        .arg(tmp.path())
-        .arg(&profile.base_image_url)
-        .output()
-        .context("running curl to download base image")?;
-    if !output.status.success() {
-        bail!(
-            "curl failed downloading {}: {}",
-            profile.base_image_url,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+    let tmp_path = sibling_temp_path(path)?;
+    let result = (|| -> Result<()> {
+        let output = Command::new("curl")
+            .args(["--fail", "--location", "--silent", "--show-error"])
+            .arg("--output")
+            .arg(&tmp_path)
+            .arg(&profile.base_image_url)
+            .output()
+            .context("running curl to download base image")?;
+        if !output.status.success() {
+            bail!(
+                "curl failed downloading {}: {}",
+                profile.base_image_url,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&tmp_path)
+            .with_context(|| format!("opening {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing {}", tmp_path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting mode on {}", tmp_path.display()))?;
+        verify_sha256(&tmp_path, &profile.base_image_sha256)?;
+        fs::rename(&tmp_path, path)
+            .with_context(|| format!("moving downloaded image to {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    tmp.as_file()
-        .sync_all()
-        .with_context(|| format!("syncing {}", tmp.path().display()))?;
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("setting mode on {}", tmp.path().display()))?;
-    verify_sha256(tmp.path(), &profile.base_image_sha256)?;
-    tmp.persist(path)
-        .map_err(|err| err.error)
-        .with_context(|| format!("moving downloaded image to {}", path.display()))?;
-    Ok(())
+    result
 }
 
 /// Create a per-profile qcow2 overlay backed by the shared base image.
@@ -111,7 +112,13 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..read]);
     }
-    Ok(hex::encode(hasher.finalize()))
+    let digest = hasher.finalize();
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut encoded, "{byte:02x}");
+    }
+    Ok(encoded)
 }
 
 /// Write a small file to the state directory with restrictive permissions.
