@@ -4,12 +4,12 @@ version = 4
 
 [[package]]
 name = "alcove"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
  "landlock",
- "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

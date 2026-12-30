@@ -1,8 +1,7 @@
 use anyhow::{Context, Result, anyhow};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,13 +26,17 @@ impl StateLock {
             .truncate(false)
             .open(path)
             .with_context(|| format!("opening lock file {}", path.display()))?;
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result != 0 {
-            return Err(anyhow!(
-                "another alcove operation holds the lock {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(anyhow!(
+                    "another alcove operation holds the lock {}",
+                    path.display()
+                ));
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(anyhow!("locking {} failed: {}", path.display(), err));
+            }
         }
         Ok(Self {
             file,
@@ -48,9 +51,11 @@ impl StateLock {
 
 impl Drop for StateLock {
     fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        // Unlock explicitly instead of relying on close: a child forked
+        // concurrently by another thread inherits the descriptor (until exec
+        // closes it via CLOEXEC) and would otherwise keep the advisory lock
+        // alive past this guard's drop.
+        let _ = self.file.unlock();
     }
 }
 

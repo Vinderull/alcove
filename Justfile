@@ -2,7 +2,7 @@
 # host KVM and a systemd user session, so they are intentionally not here.
 default: ci
 
-ci: ci-test ci-lint ci-musl
+ci: ci-test ci-lint ci-musl ci-audit
 
 ci-test:
     cargo test --locked --quiet
@@ -14,6 +14,9 @@ ci-lint:
 ci-musl:
     cargo build --release --locked --target x86_64-unknown-linux-musl
     target/x86_64-unknown-linux-musl/release/alcove --version
+
+ci-audit:
+    cargo audit
 
 # Host-only VM smoke test; requires KVM, systemd user session, and a profile.
 smoke profile:
