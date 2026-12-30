@@ -39,6 +39,7 @@ pub fn check_prereqs(profile: &ResolvedProfile) -> Result<()> {
     require_binary(&profile.qemu_img_binary)?;
     require_binary(&profile.virtiofsd_binary)?;
     require_binary(&profile.xorriso_binary)?;
+    require_binary(&profile.passt_binary)?;
     for binary in ["curl", "ssh", "systemctl", "tail", "journalctl"] {
         require_binary(binary)?;
     }
@@ -101,10 +102,8 @@ pub fn qemu_args(profile: &ResolvedProfile) -> Vec<OsString> {
     let qmp_sock = profile.qmp_sock_path.display().to_string();
     let console = profile.console_log_path.display().to_string();
     let pidfile = profile.qemu_pidfile_path.display().to_string();
-    let hostfwd = format!(
-        "user,id=net0,hostfwd=tcp:127.0.0.1:{}-:22",
-        profile.ssh_port
-    );
+    let passt_sock = passt_socket_path(profile).display().to_string();
+    let netdev = format!("stream,id=net0,server=off,addr.type=unix,addr.path={passt_sock}");
 
     [
         "-name",
@@ -128,7 +127,7 @@ pub fn qemu_args(profile: &ResolvedProfile) -> Vec<OsString> {
         "-device",
         "virtio-rng-pci",
         "-netdev",
-        &hostfwd,
+        &netdev,
         "-device",
         "virtio-net-pci,netdev=net0",
         "-chardev",
@@ -180,6 +179,39 @@ impl Drop for ChildGuard {
 pub fn run(profile: &ResolvedProfile) -> Result<()> {
     prepare_dirs(profile)?;
     cleanup_runtime_files(profile);
+
+    let passt_sock = passt_socket_path(profile);
+    let passt_forward = format!("127.0.0.1/{0}:22", profile.ssh_port);
+    let mut passt_command = Command::new(&profile.passt_binary);
+    passt_command
+        .arg("--foreground")
+        .arg("--socket")
+        .arg(&passt_sock)
+        .arg("--map-host-loopback=none")
+        .arg("--tcp-ports")
+        .arg(&passt_forward)
+        .arg("--udp-ports=none")
+        .arg("--dns")
+        .arg("10.0.2.3")
+        .arg("--dns-forward")
+        .arg("10.0.2.3");
+    if let Some(nameserver) = host_nameserver() {
+        passt_command.arg("--dns-host").arg(nameserver);
+    }
+    let mut passt = passt_command
+        .stdin(Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawning {}", profile.passt_binary))?;
+    if let Err(err) = wait_for_socket(&passt_sock, Duration::from_secs(10), &mut passt, "passt") {
+        let _ = passt.kill();
+        let _ = passt.wait();
+        return Err(err);
+    }
+    let _passt_guard = ChildGuard::new(passt, "passt");
+
+    // Landlock confines QEMU and virtiofsd. passt is spawned before the
+    // confinement is installed so it can create its user namespace, and its
+    // own seccomp/privilege-drop hardening applies to the network helper.
     let landlock_active = crate::landlock::apply(profile);
     prepare_files(profile)?;
 
@@ -212,6 +244,7 @@ pub fn run(profile: &ResolvedProfile) -> Result<()> {
         &profile.virtiofs_sock_path,
         Duration::from_secs(10),
         &mut vfs_child,
+        "virtiofsd",
     ) {
         let _ = vfs_child.kill();
         let _ = vfs_child.wait();
@@ -244,7 +277,25 @@ pub fn run(profile: &ResolvedProfile) -> Result<()> {
     }
 }
 
-fn wait_for_socket(path: &Path, timeout: Duration, child: &mut Child) -> Result<()> {
+fn passt_socket_path(profile: &ResolvedProfile) -> std::path::PathBuf {
+    profile.runtime_dir.join("passt.socket")
+}
+
+/// Read the host resolver address so passt can forward guest DNS even when
+/// /etc/resolv.conf points at a loopback stub resolver such as systemd-resolved.
+fn host_nameserver() -> Option<String> {
+    let contents = fs::read_to_string("/etc/resolv.conf").ok()?;
+    contents.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("nameserver") {
+            fields.next().map(str::to_string)
+        } else {
+            None
+        }
+    })
+}
+
+fn wait_for_socket(path: &Path, timeout: Duration, child: &mut Child, name: &str) -> Result<()> {
     let start = Instant::now();
     while start.elapsed() < timeout {
         if fs::metadata(path)
@@ -253,8 +304,11 @@ fn wait_for_socket(path: &Path, timeout: Duration, child: &mut Child) -> Result<
         {
             return Ok(());
         }
-        if let Some(status) = child.try_wait().context("checking virtiofsd")? {
-            bail!("virtiofsd exited early with status {status}");
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("checking {name}"))?
+        {
+            bail!("{name} exited early with status {status}");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -266,6 +320,7 @@ fn cleanup_runtime_files(profile: &ResolvedProfile) {
         &profile.virtiofs_sock_path,
         &profile.qmp_sock_path,
         &profile.qemu_pidfile_path,
+        &passt_socket_path(profile),
     ] {
         let _ = fs::remove_file(path);
     }
@@ -312,7 +367,8 @@ mod tests {
         assert!(joined.contains("-cpu host"));
         assert!(joined.contains("-smp 2"));
         assert!(joined.contains("-m 4096M"));
-        assert!(joined.contains("hostfwd=tcp:127.0.0.1:2323-:22"));
+        assert!(joined.contains("stream,id=net0,server=off,addr.type=unix,addr.path="));
+        assert!(joined.contains("passt.socket"));
         assert!(joined.contains("vhost-user-fs-pci,chardev=char0,tag=projects"));
         assert!(joined.contains("memory-backend-memfd,id=mem,size=4096M,share=on"));
         assert!(joined.contains(&profile.disk_path.display().to_string()));

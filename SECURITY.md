@@ -26,6 +26,11 @@ boundaries. In short:
 - QEMU, virtiofsd, and the controller run as the invoking user under a systemd
   user unit with a private PID namespace; no host root, libvirt, TAP, or
   host-wide daemon is required.
+- Guest networking uses a rootless passt helper with host-loopback mapping
+  disabled (`map-host-loopback=none`); host-loopback services are not exposed
+  through the VM network. QEMU and virtiofsd remain Landlock-confined; passt
+  runs outside that Landlock domain under its own privilege-drop and seccomp
+  hardening.
  - Landlock confinement is best-effort. Unavailable or partial enforcement logs a
    warning and continues. With ABI V10 support it includes filesystem rules,
    TCP/UDP port rules, Unix socket path resolution, and signal/abstract-socket

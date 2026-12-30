@@ -48,6 +48,7 @@ pub struct Profile {
     pub qemu_img_binary: String,
     pub virtiofsd_binary: String,
     pub xorriso_binary: String,
+    pub passt_binary: String,
 }
 
 impl Default for Profile {
@@ -79,6 +80,7 @@ impl Default for Profile {
             qemu_img_binary: "qemu-img".to_string(),
             virtiofsd_binary: "/usr/libexec/virtiofsd".to_string(),
             xorriso_binary: "xorriso".to_string(),
+            passt_binary: "passt".to_string(),
         }
     }
 }
@@ -139,6 +141,7 @@ pub struct ResolvedProfile {
     pub qemu_img_binary: String,
     pub virtiofsd_binary: String,
     pub xorriso_binary: String,
+    pub passt_binary: String,
 }
 
 impl Config {
@@ -276,6 +279,7 @@ impl ResolvedProfile {
             ("qemu_img_binary", &profile.qemu_img_binary),
             ("virtiofsd_binary", &profile.virtiofsd_binary),
             ("xorriso_binary", &profile.xorriso_binary),
+            ("passt_binary", &profile.passt_binary),
         ] {
             validate_non_empty(value, field, name)?;
             validate_control_free(value, field, name)?;
@@ -382,6 +386,7 @@ impl ResolvedProfile {
             qemu_img_binary: profile.qemu_img_binary.clone(),
             virtiofsd_binary: profile.virtiofsd_binary.clone(),
             xorriso_binary: profile.xorriso_binary.clone(),
+            passt_binary: profile.passt_binary.clone(),
         })
     }
 
