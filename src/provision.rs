@@ -121,7 +121,8 @@ trap mark_failed EXIT
 install -d -m 0755 -o "$alcove_user" -g "$alcove_group" "$alcove_home"
 chown "$alcove_user:$alcove_group" "$alcove_home"
 
-# Install base packages as root.
+# Upgrade Fedora packages and install base packages as root.
+dnf -y upgrade >/dev/null
 dnf -y install git podman nodejs npm curl jq tar gzip unzip {extra_packages} >/dev/null
 
 # Rootless Podman mappings and lingering user manager.
@@ -267,6 +268,7 @@ mod tests {
     fn script_contains_root_provisioning_and_no_sudo() {
         let profile = resolved();
         let script = render_provision_script(&profile).unwrap();
+        assert!(script.contains("dnf -y upgrade"));
         assert!(script.contains("dnf -y install git podman nodejs npm"));
         assert!(script.contains("@devcontainers/cli@0.93.0"));
         assert!(script.contains("PubkeyAuthentication yes"));

@@ -53,7 +53,7 @@ pub enum Command {
         #[arg(short, long)]
         follow: bool,
     },
-    /// Restart the VM so cloud-init reapplies provisioning (no guest sudo)
+    /// Restart the VM and rerun cloud-init provisioning (includes Fedora upgrades)
     Provision,
     /// Alias for provision (restarts and reruns cloud-init provisioning)
     Update,
