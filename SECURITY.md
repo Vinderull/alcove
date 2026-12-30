@@ -28,9 +28,10 @@ boundaries. In short:
   host-wide daemon is required.
 - Guest networking uses a rootless passt helper with host-loopback mapping
   disabled (`map-host-loopback=none`); host-loopback services are not exposed
-  through the VM network. QEMU and virtiofsd remain Landlock-confined; passt
-  runs outside that Landlock domain under its own privilege-drop and seccomp
-  hardening.
+  through the VM network. QEMU and virtiofsd receive the full Landlock policy;
+  passt receives a separate network-only Landlock policy so guest egress ports
+  are restricted without blocking `/proc/<pid>/uid_map` during its user-namespace
+  setup. passt also retains its own privilege-drop and seccomp hardening.
  - Landlock confinement is best-effort. Unavailable or partial enforcement logs a
    warning and continues. With ABI V10 support it includes filesystem rules,
    TCP/UDP port rules, Unix socket path resolution, and signal/abstract-socket

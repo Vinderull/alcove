@@ -2,8 +2,8 @@ use crate::config::ResolvedProfile;
 use anyhow::{Context, Result};
 use landlock::{
     ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, LandlockStatus, NetPort,
-    PathBeneath, PathFd, RestrictionStatus, Ruleset, RulesetAttr, RulesetCreatedAttr,
-    RulesetStatus, Scope,
+    PathBeneath, PathFd, RestrictionStatus, Ruleset, RulesetAttr, RulesetCreated,
+    RulesetCreatedAttr, RulesetStatus, Scope,
 };
 use std::path::{Path, PathBuf};
 
@@ -152,30 +152,97 @@ fn apply_inner(profile: &ResolvedProfile) -> Result<RestrictionStatus> {
     }
 
     if profile.landlock_network {
-        ruleset = ruleset
-            .add_rule(NetPort::new(profile.ssh_port, AccessNet::BindTcp))
-            .with_context(|| format!("landlock tcp bind rule port {}", profile.ssh_port))?;
-        for port in &profile.allowed_tcp_ports {
-            ruleset = ruleset
-                .add_rule(NetPort::new(*port, AccessNet::ConnectTcp))
-                .with_context(|| format!("landlock tcp connect rule port {port}"))?;
-        }
-        // BestEffort compatibility causes kernels below ABI V10 to skip these
-        // UDP rules while retaining filesystem and TCP restrictions.
-        // QEMU's slirp uses ephemeral UDP sockets for guest DNS requests.
-        ruleset = ruleset
-            .add_rule(NetPort::new(0, AccessNet::BindUdp))
-            .context("landlock udp bind rule for ephemeral ports")?;
-        for port in &profile.allowed_udp_ports {
-            ruleset = ruleset
-                .add_rule(NetPort::new(*port, AccessNet::ConnectSendUdp))
-                .with_context(|| format!("landlock udp connect/send rule port {port}"))?;
-        }
+        ruleset = add_network_rules(ruleset, profile)?;
     }
 
     ruleset
         .restrict_self()
         .context("enforcing Landlock ruleset")
+}
+
+fn add_network_rules(
+    mut ruleset: RulesetCreated,
+    profile: &ResolvedProfile,
+) -> Result<RulesetCreated> {
+    ruleset = ruleset
+        .add_rule(NetPort::new(profile.ssh_port, AccessNet::BindTcp))
+        .with_context(|| format!("landlock tcp bind rule port {}", profile.ssh_port))?;
+    for port in &profile.allowed_tcp_ports {
+        ruleset = ruleset
+            .add_rule(NetPort::new(*port, AccessNet::ConnectTcp))
+            .with_context(|| format!("landlock tcp connect rule port {port}"))?;
+    }
+    // BestEffort compatibility causes kernels below ABI V10 to skip these
+    // UDP rules while retaining filesystem and TCP restrictions.
+    ruleset = ruleset
+        .add_rule(NetPort::new(0, AccessNet::BindUdp))
+        .context("landlock udp bind rule for ephemeral ports")?;
+    for port in &profile.allowed_udp_ports {
+        ruleset = ruleset
+            .add_rule(NetPort::new(*port, AccessNet::ConnectSendUdp))
+            .with_context(|| format!("landlock udp connect/send rule port {port}"))?;
+    }
+    Ok(ruleset)
+}
+
+fn apply_network_only_inner(profile: &ResolvedProfile) -> Result<RestrictionStatus> {
+    let abi = ABI::V10;
+    let ruleset = Ruleset::default()
+        .set_compatibility(CompatLevel::BestEffort)
+        .handle_access(AccessNet::from_all(abi))?
+        .create()?;
+    let ruleset = add_network_rules(ruleset, profile)?;
+    ruleset
+        .restrict_self()
+        .context("enforcing passt Landlock network ruleset")
+}
+
+/// Confine passt's host sockets with the network portion of the policy only.
+///
+/// passt must write /proc/<pid>/uid_map while creating its user namespace, so
+/// it cannot inherit the filesystem restrictions used for QEMU/virtiofsd. The
+/// network-only ruleset is applied before passt is spawned; QEMU/virtiofsd get
+/// the full filesystem, network, and scope policy later.
+pub fn apply_network_only(profile: &ResolvedProfile) -> bool {
+    if !profile.landlock_network {
+        return false;
+    }
+    match apply_network_only_inner(profile) {
+        Ok(status) => match status.landlock {
+            LandlockStatus::NotEnabled | LandlockStatus::NotImplemented => {
+                tracing::warn!(
+                    status = ?status.landlock,
+                    "passt Landlock network policy is unavailable; continuing without it"
+                );
+                false
+            }
+            _ => {
+                if !status.no_new_privs {
+                    tracing::warn!(
+                        "passt Landlock no_new_privs was not set; treating network policy as inactive"
+                    );
+                    return false;
+                }
+                if status.ruleset == RulesetStatus::NotEnforced {
+                    tracing::warn!(
+                        "passt Landlock network ruleset was not enforced by this kernel"
+                    );
+                    return false;
+                }
+                if status.ruleset != RulesetStatus::FullyEnforced {
+                    tracing::warn!(
+                        ruleset = ?status.ruleset,
+                        "passt Landlock network policy was only partially enforced by this kernel"
+                    );
+                }
+                true
+            }
+        },
+        Err(err) => {
+            tracing::warn!("passt Landlock network setup failed; continuing without it: {err:#}");
+            false
+        }
+    }
 }
 
 /// Confine the current process (and all children) with Landlock.

@@ -222,10 +222,13 @@ ssh omp-vm
   tree at ABI V10. If Landlock is unavailable or fails setup, `alcove` warns and
   continues without it. When active, virtiofsd uses `--sandbox=none`; otherwise
   it falls back to its namespace sandbox. Network port rules are enabled by
-  default for QEMU/virtiofsd direct sockets: TCP connect is limited to
+  default for the combined policy: TCP connect is limited to
   `22, 53, 80, 443`, TCP bind only to the profile's SSH port, UDP connect/send
-  to `53, 123`, and UDP ephemeral binds are allowed. Guest egress is handled by
-  the separate passt helper outside the Landlock domain. Landlock scopes also
+  to `53, 123`, and UDP ephemeral binds are allowed. passt gets its own
+  **network-only** Landlock ruleset before it starts (it still needs filesystem
+  access to `/proc/<pid>/uid_map` while creating its user namespace), so the
+  same port restrictions govern guest egress through passt. QEMU/virtiofsd
+  receive the full filesystem, network, and scope ruleset. Landlock scopes also
   prevent the confined process tree from signaling host processes outside its
   domain or connecting to abstract UNIX sockets outside it. Set
   `landlock_network = false` to disable network restrictions, or override
@@ -234,9 +237,9 @@ ssh omp-vm
   loopback SSH forwarding (`127.0.0.1:<ssh_port>`). Guest gateway/loopback
   mapping is disabled (`map-host-loopback=none`), so host-loopback services are
   not reachable through the VM network; there is no guest inbound listener
-  other than the forwarded SSH port. passt runs with its own privilege drop and
-  seccomp policy outside the QEMU Landlock domain; QEMU connects to it over a
-  runtime Unix socket.
+  other than the forwarded SSH port. passt runs under its own network-only
+  Landlock policy plus privilege drop and seccomp hardening; QEMU/virtiofsd run
+  under the full Landlock policy and connect to passt over a runtime Unix socket.
 - **Secrets:** `forward_env` defaults to `OPENROUTER_API_KEY`. Variables are
   forwarded over SSH only when present in the host environment at connection
   time and accepted by the guest's `sshd`; they are not written to profile config
