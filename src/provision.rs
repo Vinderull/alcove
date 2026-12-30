@@ -110,15 +110,10 @@ pub fn wait_template_console(profile: &ResolvedProfile, timeout: Duration) -> Re
     let start = Instant::now();
     loop {
         if let Ok(console) = fs::read_to_string(&profile.console_log_path) {
-            if console.contains("template: sealed") {
-                return Ok(());
-            }
-            if let Some(line) = console
-                .lines()
-                .find(|line| line.contains("template: failed"))
-            {
-                let detail = sanitize_for_display(line.as_bytes());
-                bail!("template provisioning failed: {}", detail.trim());
+            match template_console_status(&console) {
+                Some(Ok(())) => return Ok(()),
+                Some(Err(detail)) => bail!("template provisioning failed: {}", detail.trim()),
+                None => {}
             }
         }
         if start.elapsed() >= timeout {
@@ -136,6 +131,16 @@ pub fn wait_template_console(profile: &ResolvedProfile, timeout: Duration) -> Re
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+fn template_console_status(console: &str) -> Option<Result<(), String>> {
+    if console.contains("template: sealed") {
+        return Some(Ok(()));
+    }
+    console
+        .lines()
+        .find(|line| line.contains("template: failed"))
+        .map(|line| Err(sanitize_for_display(line.as_bytes())))
 }
 
 fn base_body(profile: &ResolvedProfile) -> String {
@@ -239,6 +244,7 @@ runuser -u "$alcove_user" -- env HOME="$alcove_home" XDG_RUNTIME_DIR="/run/user/
 for rc in "$alcove_home/.bashrc" "$alcove_home/.bash_profile"; do
   touch "$rc"
   if ! grep -q '# alcove: user-local binaries' "$rc"; then
+    # shellcheck disable=SC2016
     printf '\n# alcove: user-local binaries\ncase ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac\n' >> "$rc"
   fi
   chown "$alcove_user:$alcove_group" "$rc"
@@ -262,10 +268,13 @@ for group in $(id -nG "$alcove_user"); do
   fi
 done
 passwd -l "$alcove_user" >/dev/null 2>&1 || true
-if id -nG "$alcove_user" | tr ' ' '\n' | grep -qx wheel; then
-  echo "guest user remains in wheel" >&2
-  exit 1
-fi
+groups_out="$(id -nG "$alcove_user")"
+case " $groups_out " in
+  *" wheel "*)
+    echo "guest user remains in wheel" >&2
+    exit 1
+    ;;
+esac
 if command -v sudo >/dev/null 2>&1; then
   echo "sudo remains installed" >&2
   exit 1
@@ -406,9 +415,9 @@ rm -f /root/.bash_history /home/*/.bash_history
 # Remove any default cloud-image user (e.g. fedora) so the profile's
 # cloud-init can create its own user with the configured UID without a
 # UID collision.
-for u in $(awk -F: '$3 >= 1000 && $3 < 65534 {{print $1}}' /etc/passwd); do
+while IFS= read -r u; do
   userdel -r "$u" >/dev/null 2>&1 || true
-done
+done < <(awk -F: '$3 >= 1000 && $3 < 65534 {{print $1}}' /etc/passwd)
 
 printf 'ok\n' > {TEMPLATE_READY_MARKER}
 chmod 0644 {TEMPLATE_READY_MARKER}
@@ -477,6 +486,58 @@ mod tests {
         assert!(!script.contains("sudo true"));
         assert!(!script.contains("sudo tee"));
         assert!(!script.contains("mount -t virtiofs"));
+    }
+
+    #[test]
+    fn generated_provision_scripts_pass_syntax_check() {
+        let profile = resolved();
+        let scripts = [
+            ("full", render_provision_script(&profile).unwrap()),
+            ("template", render_template_script(&profile).unwrap()),
+            ("applied", render_template_applied_script(&profile).unwrap()),
+        ];
+        let dir = tempfile::TempDir::new().unwrap();
+        for (name, script) in scripts {
+            let path = dir.path().join(format!("{name}.sh"));
+            fs::write(&path, script).unwrap();
+            let output = std::process::Command::new("bash")
+                .args(["-n", path.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{name} script failed bash -n: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if std::process::Command::new("shellcheck")
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+            {
+                let output = std::process::Command::new("shellcheck")
+                    .args(["-s", "bash", path.to_str().unwrap()])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{name} script failed shellcheck: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn template_console_status_reports_sealed_failed_and_pending() {
+        assert!(matches!(
+            template_console_status("boot\n[ ok ] template: sealed\n"),
+            Some(Ok(()))
+        ));
+        assert!(matches!(
+            template_console_status("cloud-init: template: failed rc=1\n"),
+            Some(Err(_))
+        ));
+        assert!(template_console_status("booting...\n").is_none());
     }
 
     #[test]

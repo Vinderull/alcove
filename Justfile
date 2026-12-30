@@ -22,6 +22,14 @@ ci-audit:
 smoke profile:
     ./scripts/smoke-test.sh {{quote(profile)}}
 
+# Template clone smoke test; requires KVM and a disposable profile/config.
+smoke-template:
+    ./scripts/template-smoke-test.sh
+
+# Fast template clone check reusing an existing local template.
+smoke-template-fast:
+    ./scripts/template-smoke-test.sh --fast
+
 # Build the static release binary under a stable upload filename.
 build-release:
     cargo build --release --locked --target x86_64-unknown-linux-musl
