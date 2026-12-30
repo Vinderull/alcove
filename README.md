@@ -144,6 +144,11 @@ cargo test --quiet
 cargo clippy --all-targets -- -D warnings
 ```
 
+A `.devcontainer/` configuration is included for editing, building, and running
+unit tests with the pinned Rust image and musl target. A devcontainer does not
+have host KVM/systemd user access, so full VM boot/provisioning smoke tests must
+run on the host outside the container.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).

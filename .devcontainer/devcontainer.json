@@ -1,0 +1,23 @@
+// For format details, see https://aka.ms/devcontainer.json.
+{
+    "name": "Alcove (Rust)",
+    "build": {
+        // Path is relative to the devcontainer.json file.
+        "dockerfile": "Dockerfile"
+    },
+    // Named volume for the cargo crate registry. This survives container
+    // rebuilds and avoids re-downloading crates every time
+    // `devcontainer up --remove-existing-container` runs.
+    "mounts": [
+        {
+            "source": "alcove-cargo-registry",
+            "target": "/usr/local/cargo/registry",
+            "type": "volume"
+        }
+    ],
+    // Fresh Docker named volumes start root-owned, which blocks the vscode
+    // user from writing the cargo registry cache. Rootless Podman volumes are
+    // already owned by the dev user, and sudo is unavailable under rootless
+    // user namespaces, so only chown when the directory is not writable.
+    "postCreateCommand": "test -w /usr/local/cargo/registry || sudo chown -R vscode:rustlang /usr/local/cargo/registry"
+}
