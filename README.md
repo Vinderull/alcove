@@ -159,7 +159,7 @@ alcove status             # service, SSH, hostname, uptime
 alcove logs -f            # follow unit journal and guest console
 alcove console            # show serial console tail
 alcove restart
-alcove provision          # restart VM to rerun cloud-init provisioning
+alcove provision          # restart VM, rerun cloud-init, upgrade Fedora packages
 alcove update             # alias for provision
 alcove ssh-config         # print Host block for ~/.ssh/config
 alcove enable             # enable the systemd user unit at login
@@ -191,7 +191,8 @@ ssh omp-vm
 - **Guest:** Fedora Cloud Base provisioned as root by cloud-init, with a
   non-sudo guest user, rootless Podman, devcontainer CLI, OMP, `AcceptEnv` for
   configured forwarded environment variables, and an executable
-  `/usr/local/bin/with-dev`.
+  `/usr/local/bin/with-dev`. `alcove update` restarts the VM and runs Fedora
+  package upgrades as root through cloud-init; the guest user has no `sudo`.
 - **Workspace:** the host workspace directory is shared over virtiofs at the
   configured guest workspace path; host files outside the configured workspace
   are not mounted into the guest.
@@ -280,7 +281,8 @@ The built-in recipes are:
 Both recipes install user-owned binaries under `~/.local/bin`, which is added to
 PATH for login/interactive shells and `alcove ssh` commands. `alcove provision`
 and `alcove update` restart the VM and force cloud-init to reapply the profile's
-pinned tooling and `harness_version` (defaults: OMP `19.9.0`, hax `0.8.0`);
+pinned tooling and `harness_version` (defaults: OMP `19.9.0`, hax `0.8.0`) and
+upgrade Fedora packages. Updated kernels take effect on the next restart;
 legacy `omp_version` / `hax_version` profile keys are accepted as aliases for
 `harness_version`. The architecture separates the VM/runtime lifecycle from
 harness recipes so additional agent harnesses can be added without changing

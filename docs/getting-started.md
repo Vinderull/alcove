@@ -122,7 +122,7 @@ On the first run Alcove:
 4. Starts `alcove@<profile>.service`; cloud-init applies the seed on first boot.
 5. Waits for SSH and for cloud-init provisioning to complete.
 
-Cloud-init root provisioning installs:
+Cloud-init root provisioning upgrades Fedora packages and installs:
 
 - the non-sudo guest user (`wheel` removed, locked password, no `sudo` package)
 - rootless Podman and subuid/subgid mappings
@@ -159,10 +159,10 @@ alcove ssh -- omp --version
 
 OMP is installed in the guest at `~/.local/bin/omp`, owned by the guest user,
 so its built-in `omp update` can replace the binary. `alcove provision`/`update`
-restarts the VM and reruns cloud-init to reapply the profile's pinned
-`harness_version`, overwriting a self-updated binary; use `alcove update` when
-you want the pinned version, or `omp update` inside the guest when you want
-OMP's latest release.
+restarts the VM and reruns cloud-init to upgrade Fedora packages and reapply the
+profile's pinned `harness_version`, overwriting a self-updated binary; use
+`alcove update` when you want the pinned version and current Fedora packages, or
+`omp update` inside the guest when you want OMP's latest release.
 
 hax is installed at `~/.local/bin/hax` from its static Linux release archive.
 Its config lives in `~/.config/hax/config.json` and state/auth/sessions in
@@ -233,7 +233,7 @@ alcove restart         # down + up
 alcove logs            # recent unit journal and guest console
 alcove logs -f         # follow the guest console
 alcove console         # show serial console tail
-alcove provision       # restart VM and rerun cloud-init provisioning
+alcove provision       # restart VM, rerun cloud-init, upgrade Fedora packages
 alcove update          # alias for provision
 alcove enable          # start the profile at user login
 alcove disable         # disable login auto-start
@@ -311,6 +311,9 @@ Common issues:
   reachable; `alcove update` restarts the VM to rerun cloud-init provisioning.
   The guest user intentionally has no `sudo`; use host-side `alcove update`
   instead.
+- **Fedora updates** - `alcove update` runs `dnf upgrade` as root during
+  cloud-init provisioning and reinstalls the pinned tooling. A newly installed
+  kernel becomes active on the next `alcove restart` or `alcove down && alcove up`.
 - **Landlock warning** - the VM continues without Landlock or with partial
   enforcement; this is intentional best-effort hardening.
 - **Network connections fail on a custom port** - Landlock network rules are
