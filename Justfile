@@ -5,12 +5,33 @@ default: ci
 ci: ci-test ci-lint ci-musl
 
 ci-test:
-    cargo test --quiet
+    cargo test --locked --quiet
 
 ci-lint:
     cargo fmt --check
-    cargo clippy --all-targets -- -D warnings
+    cargo clippy --locked --all-targets -- -D warnings
 
 ci-musl:
-    cargo build --release --target x86_64-unknown-linux-musl
+    cargo build --release --locked --target x86_64-unknown-linux-musl
     target/x86_64-unknown-linux-musl/release/alcove --version
+
+# Build the static release binary under a stable upload filename.
+build-release:
+    cargo build --release --locked --target x86_64-unknown-linux-musl
+    install -m 0755 target/x86_64-unknown-linux-musl/release/alcove target/alcove-x86_64-unknown-linux-musl
+    cd target && sha256sum alcove-x86_64-unknown-linux-musl > alcove-x86_64-unknown-linux-musl.sha256
+
+# Verify VERSION is plain X.Y.Z and equals the Cargo.toml [package] version.
+release-check version:
+    printf '%s\n' {{quote(version)}} | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
+        || { printf 'error: release-check VERSION must be plain X.Y.Z, got %s\n' {{quote(version)}} >&2; exit 1; } \
+        ; actual="$(sed -n '/^\[package\]$/,/^\[/s/^version = "\([^"]*\)"$/\1/p' Cargo.toml)" \
+        ; test -n "$actual" \
+        || { printf 'error: no [package] version found in Cargo.toml\n' >&2; exit 1; } \
+        ; test "$actual" = {{quote(version)}} \
+        || { printf 'error: VERSION %s does not match the Cargo.toml package version %s\n' {{quote(version)}} "$actual" >&2; exit 1; }
+
+# Create and push the validated vVERSION tag; the release workflow publishes it.
+release version: (release-check version)
+    git tag v{{quote(version)}}
+    git push origin v{{quote(version)}}
