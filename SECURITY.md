@@ -24,7 +24,8 @@ boundaries. In short:
 - The configured `workspace` is shared read/write with the guest. Guest workloads
   are expected to read and modify files there.
 - QEMU, virtiofsd, and the controller run as the invoking user under a systemd
-  user unit; no host root, libvirt, TAP, or host-wide daemon is required.
+  user unit with a private PID namespace; no host root, libvirt, TAP, or
+  host-wide daemon is required.
 - Landlock confinement is best-effort. Unavailable or partial enforcement logs a
   warning and continues. With ABI V10 support it includes filesystem rules,
   TCP/UDP port rules, Unix socket path resolution, and signal/abstract-socket
