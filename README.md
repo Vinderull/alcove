@@ -152,14 +152,14 @@ Per-profile runtime files live under `$XDG_RUNTIME_DIR/alcove-<profile>/`.
 For a step-by-step walkthrough, see [Getting Started](docs/getting-started.md).
 
 ```sh
-alcove up                 # start VM, wait for SSH, provision if needed
+alcove up                 # start VM, wait for SSH and cloud-init provisioning
 alcove ssh                # interactive shell in the guest
 alcove ssh -- omp         # run a command in the guest
 alcove status             # service, SSH, hostname, uptime
 alcove logs -f            # follow unit journal and guest console
 alcove console            # show serial console tail
 alcove restart
-alcove provision          # install/update Podman, devcontainer CLI, OMP
+alcove provision          # restart VM to rerun cloud-init provisioning
 alcove update             # alias for provision
 alcove ssh-config         # print Host block for ~/.ssh/config
 alcove enable             # enable the systemd user unit at login
@@ -188,9 +188,10 @@ ssh omp-vm
   runs `alcove run --profile %i` with `PrivateTmp`, `NoNewPrivileges`,
   `RestrictSUIDSGID`, `LockPersonality`, a per-profile runtime directory, and
   cgroup-wide cleanup.
-- **Guest:** Fedora Cloud Base with cloud-init provisioning, rootless Podman,
-  devcontainer CLI, OMP, `AcceptEnv` for configured forwarded environment
-  variables, and an executable `/usr/local/bin/with-dev`.
+- **Guest:** Fedora Cloud Base provisioned as root by cloud-init, with a
+  non-sudo guest user, rootless Podman, devcontainer CLI, OMP, `AcceptEnv` for
+  configured forwarded environment variables, and an executable
+  `/usr/local/bin/with-dev`.
 - **Workspace:** the host workspace directory is shared over virtiofs at the
   configured guest workspace path; host files outside the configured workspace
   are not mounted into the guest.
@@ -200,6 +201,11 @@ ssh omp-vm
 - **Primary boundary:** the QEMU guest. Agents, devcontainers, and untrusted
   project commands run inside the guest as a non-root user; rootless Podman and
   `/usr/local/bin/with-dev` run there.
+- **Guest privilege:** the guest user has no password, is removed from all
+  supplementary groups (including `wheel`), and `sudo` is removed during
+  cloud-init provisioning. Root SSH login and password authentication are
+  disabled. Guest tooling is installed by a root cloud-init script at boot;
+  host commands never provision through the guest user or guest sudo.
 - **Host workspace:** `workspace` is shared read/write over virtiofs. Anything
   running in the guest can read or modify files in that directory. Host files
   outside the configured workspace are not mounted.
@@ -273,11 +279,12 @@ The built-in recipes are:
 
 Both recipes install user-owned binaries under `~/.local/bin`, which is added to
 PATH for login/interactive shells and `alcove ssh` commands. `alcove provision`
-and `alcove update` reinstall the profile's pinned `harness_version` (defaults:
-OMP `19.9.0`, hax `0.8.0`); legacy `omp_version` / `hax_version` profile keys are
-accepted as aliases for `harness_version`. The architecture separates the
-VM/runtime lifecycle from harness recipes so additional agent harnesses can be
-added without changing QEMU, seed, QMP, SSH, or systemd management.
+and `alcove update` restart the VM and force cloud-init to reapply the profile's
+pinned tooling and `harness_version` (defaults: OMP `19.9.0`, hax `0.8.0`);
+legacy `omp_version` / `hax_version` profile keys are accepted as aliases for
+`harness_version`. The architecture separates the VM/runtime lifecycle from
+harness recipes so additional agent harnesses can be added without changing
+QEMU, seed, QMP, SSH, or systemd management.
 
 Example hax profile:
 
@@ -352,9 +359,9 @@ and devcontainer features. The following guest pins are manual and are defined i
      the new GitHub release and `SHA256SUMS` plus the `hax-<version>-linux-x86_64.tar.gz`
      asset.
   2. Update the corresponding `DEFAULT_*_VERSION` constant.
-  3. Run `alcove provision`/`update` in a test VM, verify the binary in
-     `~/.local/bin/`, and run the smoke test (use `ALCOVE_SMOKE_HARNESS=hax` for
-     hax profiles).
+  3. Run `alcove provision`/`update` in a test VM (restarts and reruns
+     cloud-init), verify the binary in `~/.local/bin/`, and run the smoke test
+     (use `ALCOVE_SMOKE_HARNESS=hax` for hax profiles).
 - **devcontainer CLI:** `DEFAULT_DEVCONTAINER_VERSION` (profile
   `devcontainer_version`)
   1. Check the new npm release of `@devcontainers/cli`.

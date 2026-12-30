@@ -106,33 +106,3 @@ pub fn run_interactive(profile: &ResolvedProfile, command: &[String]) -> Result<
     append_remote_command(&mut cmd, command);
     cmd.status().context("running ssh")
 }
-
-/// Convenience for provisioning: pass a script on stdin to `bash -s`.
-pub fn run_script(profile: &ResolvedProfile, script: &str) -> Result<Output> {
-    use std::io::Write;
-    use std::process::ChildStdin;
-
-    let mut child = ssh_command(profile, false, false)
-        .arg("bash")
-        .arg("-s")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawning ssh for remote script")?;
-    {
-        let stdin: &mut ChildStdin = child
-            .stdin
-            .as_mut()
-            .context("ssh stdin pipe was not created")?;
-        stdin
-            .write_all(format!("{REMOTE_PATH_PREFIX}\n").as_bytes())
-            .context("writing PATH setup to ssh stdin")?;
-        stdin
-            .write_all(script.as_bytes())
-            .context("writing script to ssh stdin")?;
-    }
-    child
-        .wait_with_output()
-        .context("waiting for remote script")
-}

@@ -59,18 +59,22 @@ pub fn binary_name(harness: Harness) -> &'static str {
 }
 
 fn omp_install_script(profile: &ResolvedProfile) -> String {
+    let user = shell_quote(&profile.guest_user);
+    let guest_home = shell_quote(&format!("/home/{}", profile.guest_user));
     format!(
         r#"# Install/update OMP {version_comment}
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
 base="https://github.com/can1357/oh-my-pi/releases/download/v{version_plain}"
 curl -fLsS "$base/omp-linux-x64" -o "$tmp/omp-linux-x64"
 curl -fLsS "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
 (cd "$tmp" && grep ' omp-linux-x64$' SHA256SUMS.txt | sha256sum -c - >/dev/null)
-install -Dm 0755 "$tmp/omp-linux-x64" "$HOME/.local/bin/omp"
-sudo rm -f /usr/local/bin/omp
+guest_user={user}
+guest_home={guest_home}
+guest_group=$(id -gn "$guest_user")
+install -d -m 0755 -o "$guest_user" -g "$guest_group" "$guest_home/.local/bin"
+install -m 0755 -o "$guest_user" -g "$guest_group" "$tmp/omp-linux-x64" "$guest_home/.local/bin/omp"
+rm -f /usr/local/bin/omp
 rm -rf "$tmp"
-trap - EXIT
 "#,
         version_comment = profile.harness_version,
         version_plain = profile.harness_version,
@@ -78,10 +82,11 @@ trap - EXIT
 }
 
 fn hax_install_script(profile: &ResolvedProfile) -> String {
+    let user = shell_quote(&profile.guest_user);
+    let guest_home = shell_quote(&format!("/home/{}", profile.guest_user));
     format!(
         r#"# Install/update hax {version_comment}
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
 version="{version_plain}"
 base="https://github.com/OleksandrChekhovskyi/hax/releases/download/v${{version}}"
 asset="hax-${{version}}-linux-x86_64.tar.gz"
@@ -89,9 +94,12 @@ curl -fLsS "$base/$asset" -o "$tmp/$asset"
 curl -fLsS "$base/SHA256SUMS" -o "$tmp/SHA256SUMS"
 (cd "$tmp" && grep -F "  $asset" SHA256SUMS | sha256sum -c - >/dev/null)
 tar -xzf "$tmp/$asset" -C "$tmp"
-install -Dm 0755 "$tmp/hax" "$HOME/.local/bin/hax"
+guest_user={user}
+guest_home={guest_home}
+guest_group=$(id -gn "$guest_user")
+install -d -m 0755 -o "$guest_user" -g "$guest_group" "$guest_home/.local/bin"
+install -m 0755 -o "$guest_user" -g "$guest_group" "$tmp/hax" "$guest_home/.local/bin/hax"
 rm -rf "$tmp"
-trap - EXIT
 "#,
         version_comment = profile.harness_version,
         version_plain = profile.harness_version,
@@ -140,9 +148,10 @@ mod tests {
         assert!(script.contains("releases/download/v12.34.56"));
         assert!(script.contains("omp-linux-x64"));
         assert!(script.contains("sha256sum -c"));
-        assert!(script.contains("install -Dm 0755"));
-        assert!(script.contains("\"$HOME/.local/bin/omp\""));
-        assert!(script.contains("sudo rm -f /usr/local/bin/omp"));
+        assert!(script.contains("install -m 0755"));
+        assert!(script.contains("\"$guest_home/.local/bin/omp\""));
+        assert!(script.contains("rm -f /usr/local/bin/omp"));
+        assert!(!script.contains("sudo "));
     }
 
     #[test]
@@ -156,7 +165,7 @@ mod tests {
         assert!(script.contains("hax-${version}-linux-x86_64.tar.gz"));
         assert!(script.contains("SHA256SUMS"));
         assert!(script.contains("sha256sum -c"));
-        assert!(script.contains("install -Dm 0755 \"$tmp/hax\" \"$HOME/.local/bin/hax\""));
+        assert!(script.contains("install -m 0755 -o \"$guest_user\" -g \"$guest_group\" \"$tmp/hax\" \"$guest_home/.local/bin/hax\""));
         assert_eq!(resolved.harness_version, "1.2.3");
         assert!(extra_packages(Harness::Hax).contains("fzf"));
         assert!(check_script(Harness::Hax).contains("hax"));

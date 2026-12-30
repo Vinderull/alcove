@@ -41,6 +41,15 @@ remote_script='
 set -e
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 hostname
+if id -nG | tr " " "\n" | grep -qx wheel; then
+  echo "smoke-test: guest user must not be in wheel" >&2
+  exit 1
+fi
+if command -v sudo >/dev/null 2>&1; then
+  echo "smoke-test: sudo must not be installed in the guest" >&2
+  exit 1
+fi
+echo "guest privilege check: no wheel membership, no sudo"
 devcontainer --version
 podman --version
 test -x /usr/local/bin/with-dev

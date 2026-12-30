@@ -30,7 +30,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum Command {
-    /// Start the VM and wait for SSH; auto-provisions if tooling is missing
+    /// Start the VM and wait for SSH and cloud-init provisioning
     Up,
     /// Power off / stop the VM
     Down,
@@ -53,9 +53,9 @@ pub enum Command {
         #[arg(short, long)]
         follow: bool,
     },
-    /// Install/update Podman, devcontainer CLI, and the configured harness
+    /// Restart the VM so cloud-init reapplies provisioning (no guest sudo)
     Provision,
-    /// Alias for provision (updates tooling)
+    /// Alias for provision (restarts and reruns cloud-init provisioning)
     Update,
     /// Enable login auto-start for the profile's systemd user unit
     Enable,
