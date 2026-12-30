@@ -1,0 +1,219 @@
+use crate::config::ResolvedProfile;
+use anyhow::{Context, Result};
+use landlock::{
+    ABI, Access, AccessFs, CompatLevel, Compatible, LandlockStatus, PathBeneath, PathFd,
+    RestrictionStatus, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
+};
+use std::path::{Path, PathBuf};
+
+/// Read-only paths needed by QEMU/virtiofsd and their libraries.
+fn read_paths(profile: &ResolvedProfile) -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from("/usr"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/sbin"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+        PathBuf::from("/etc"),
+        PathBuf::from("/run/systemd/resolve"),
+        PathBuf::from("/proc"),
+        PathBuf::from("/sys"),
+        profile.state_dir.clone(),
+        profile.base_image_path.clone(),
+        PathBuf::from("/dev/null"),
+        PathBuf::from("/dev/zero"),
+        PathBuf::from("/dev/full"),
+        PathBuf::from("/dev/random"),
+        PathBuf::from("/dev/urandom"),
+        PathBuf::from("/dev/kvm"),
+    ];
+    if let Ok(resolv) = std::fs::canonicalize("/etc/resolv.conf") {
+        paths.push(resolv);
+    }
+    for binary in [
+        &profile.qemu_binary,
+        &profile.qemu_img_binary,
+        &profile.virtiofsd_binary,
+        &profile.xorriso_binary,
+    ] {
+        let path = Path::new(binary);
+        if path.is_absolute() {
+            paths.push(path.to_path_buf());
+        }
+    }
+    paths
+}
+
+/// Writable directories needed during VM execution.
+fn write_dirs(profile: &ResolvedProfile) -> Vec<PathBuf> {
+    vec![
+        profile.state_dir.clone(),
+        profile.runtime_dir.clone(),
+        profile.workspace.clone(),
+        PathBuf::from("/tmp"),
+    ]
+}
+
+/// Directories that virtiofsd must be able to traverse/open when opening
+/// mount points on the way to the shared workspace.
+fn mountpoint_ancestors(profile: &ResolvedProfile) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    let mut current = profile.workspace.as_path();
+    while let Some(parent) = current.parent() {
+        let (Ok(cur_meta), Ok(parent_meta)) = (current.metadata(), parent.metadata()) else {
+            current = parent;
+            continue;
+        };
+        if cur_meta.dev() != parent_meta.dev() {
+            out.push(current.to_path_buf());
+        }
+        current = parent;
+    }
+    out
+}
+
+fn apply_inner(profile: &ResolvedProfile) -> Result<RestrictionStatus> {
+    let abi = ABI::V6;
+    let read = AccessFs::from_read(abi);
+    let all = AccessFs::from_all(abi);
+
+    let mut ruleset = Ruleset::default()
+        .set_compatibility(CompatLevel::BestEffort)
+        .handle_access(all)?
+        .create()?;
+
+    for path in read_paths(profile) {
+        if !path.exists() {
+            tracing::debug!("landlock: skipping missing path {}", path.display());
+            continue;
+        }
+        let fd = PathFd::new(&path).with_context(|| format!("landlock path {}", path.display()))?;
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(fd, read))
+            .with_context(|| format!("landlock read rule {}", path.display()))?;
+    }
+    for path in write_dirs(profile) {
+        if !path.exists() {
+            tracing::debug!("landlock: skipping missing path {}", path.display());
+            continue;
+        }
+        let fd = PathFd::new(&path).with_context(|| format!("landlock path {}", path.display()))?;
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(fd, all))
+            .with_context(|| format!("landlock write rule {}", path.display()))?;
+    }
+    for path in mountpoint_ancestors(profile) {
+        let fd = PathFd::new(&path).with_context(|| format!("landlock path {}", path.display()))?;
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(fd, AccessFs::ReadDir))
+            .with_context(|| format!("landlock mountpoint rule {}", path.display()))?;
+    }
+    let rw_file = AccessFs::ReadFile | AccessFs::WriteFile;
+    for path in [
+        "/dev/null",
+        "/dev/zero",
+        "/dev/full",
+        "/dev/random",
+        "/dev/urandom",
+    ] {
+        let path = PathBuf::from(path);
+        if !path.exists() {
+            continue;
+        }
+        let fd = PathFd::new(&path).with_context(|| format!("landlock path {}", path.display()))?;
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(fd, rw_file))
+            .with_context(|| format!("landlock device rule {}", path.display()))?;
+    }
+    let kvm = PathBuf::from("/dev/kvm");
+    if kvm.exists() {
+        let fd = PathFd::new(&kvm).with_context(|| "landlock path /dev/kvm")?;
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(
+                fd,
+                AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::IoctlDev,
+            ))
+            .with_context(|| "landlock device rule /dev/kvm")?;
+    }
+
+    ruleset
+        .restrict_self()
+        .context("enforcing Landlock ruleset")
+}
+
+/// Confine the current process (and all children) with Landlock.
+///
+/// This is irreversible. Landlock is best-effort hardening: setup or kernel
+/// support failures only warn and let the VM start unconfined. Returns whether
+/// Landlock is active for this process so callers can choose the right
+/// virtiofsd sandbox mode.
+pub fn apply(profile: &ResolvedProfile) -> bool {
+    match apply_inner(profile) {
+        Ok(status) => match status.landlock {
+            LandlockStatus::NotEnabled | LandlockStatus::NotImplemented => {
+                tracing::warn!(
+                    status = ?status.landlock,
+                    "Landlock is unavailable; continuing without Landlock hardening"
+                );
+                false
+            }
+            _ => {
+                if status.ruleset != RulesetStatus::FullyEnforced {
+                    tracing::warn!(
+                        ruleset = ?status.ruleset,
+                        "Landlock ruleset was only partially enforced by this kernel"
+                    );
+                } else {
+                    tracing::debug!("Landlock ruleset fully enforced (requested ABI V6)");
+                }
+                true
+            }
+        },
+        Err(err) => {
+            tracing::warn!("Landlock setup failed; continuing without Landlock hardening: {err:#}");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, ResolvedProfile};
+    use crate::paths::Paths;
+    use std::fs;
+
+    fn profile() -> ResolvedProfile {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "private").unwrap();
+        fs::write(home.join(".ssh/id_ed25519.pub"), "public").unwrap();
+        let paths = Paths {
+            home: home.clone(),
+            config_dir: home.join(".config/alcove"),
+            data_dir: home.join(".local/share/alcove"),
+            runtime_dir: home.join(".run"),
+            systemd_user_dir: home.join(".config/systemd/user"),
+        };
+        let config = Config::parse("[profiles.dev]\nworkspace = \"~/projects/demo\"\n").unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        std::mem::forget(dir);
+        ResolvedProfile::new(name, profile, &paths).unwrap()
+    }
+
+    #[test]
+    fn policy_covers_system_workspace_and_devices() {
+        let profile = profile();
+        let read = read_paths(&profile);
+        assert!(read.contains(&PathBuf::from("/usr")));
+        assert!(read.contains(&PathBuf::from("/proc")));
+        assert!(read.contains(&PathBuf::from("/dev/kvm")));
+        let write = write_dirs(&profile);
+        assert!(write.contains(&profile.state_dir));
+        assert!(write.contains(&profile.runtime_dir));
+        assert!(write.contains(&profile.workspace));
+        assert!(!write.contains(&PathBuf::from("/")));
+    }
+}

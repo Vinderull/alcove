@@ -1,0 +1,149 @@
+use crate::config::ResolvedProfile;
+use crate::state::write_atomic;
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+use tempfile::Builder;
+
+/// Ensure the shared base image exists and matches its pinned SHA-256.
+pub fn ensure_base_image(profile: &ResolvedProfile) -> Result<()> {
+    let path = &profile.base_image_path;
+    if path.is_file() {
+        verify_sha256(path, &profile.base_image_sha256)?;
+        return Ok(());
+    }
+
+    let parent = path
+        .parent()
+        .with_context(|| format!("base image path has no parent: {}", path.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let tmp = Builder::new()
+        .prefix(".base-image-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .with_context(|| format!("creating temporary image in {}", parent.display()))?;
+
+    let output = Command::new("curl")
+        .args(["--fail", "--location", "--silent", "--show-error"])
+        .arg("--output")
+        .arg(tmp.path())
+        .arg(&profile.base_image_url)
+        .output()
+        .context("running curl to download base image")?;
+    if !output.status.success() {
+        bail!(
+            "curl failed downloading {}: {}",
+            profile.base_image_url,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("syncing {}", tmp.path().display()))?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting mode on {}", tmp.path().display()))?;
+    verify_sha256(tmp.path(), &profile.base_image_sha256)?;
+    tmp.persist(path)
+        .map_err(|err| err.error)
+        .with_context(|| format!("moving downloaded image to {}", path.display()))?;
+    Ok(())
+}
+
+/// Create a per-profile qcow2 overlay backed by the shared base image.
+pub fn ensure_overlay(profile: &ResolvedProfile) -> Result<()> {
+    if profile.disk_path.is_file() {
+        return Ok(());
+    }
+    let parent = profile
+        .disk_path
+        .parent()
+        .with_context(|| format!("disk path has no parent: {}", profile.disk_path.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+
+    let backing = profile.base_image_path.display().to_string();
+    let disk = profile.disk_path.display().to_string();
+    let size = format!("{}G", profile.disk_gib);
+    let output = Command::new(&profile.qemu_img_binary)
+        .args(["create", "-f", "qcow2", "-F", "qcow2", "-b", &backing])
+        .arg(&disk)
+        .arg(&size)
+        .output()
+        .with_context(|| format!("running {}", profile.qemu_img_binary))?;
+    if !output.status.success() {
+        bail!(
+            "{} create failed for {}: {}",
+            profile.qemu_img_binary,
+            profile.disk_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    // Ensure the just-created overlay is private to the user.
+    let _ = fs::set_permissions(&profile.disk_path, fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+pub fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
+    let actual = sha256_file(path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        bail!(
+            "SHA-256 mismatch for {}: expected {expected}, got {actual}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Write a small file to the state directory with restrictive permissions.
+pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
+    write_atomic(path, contents, Some(0o600))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn verifies_sha256_case_insensitively() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("blob");
+        fs::write(&path, b"hello").unwrap();
+        let digest = sha256_file(&path).unwrap();
+        assert_eq!(
+            digest,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        verify_sha256(&path, &digest.to_uppercase()).unwrap();
+        assert!(verify_sha256(&path, "deadbeef").is_err());
+    }
+
+    #[test]
+    fn write_private_sets_mode() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("nested/file");
+        write_private(&path, b"secret").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}

@@ -1,0 +1,630 @@
+use crate::paths::{
+    Paths, expand_user_path, validate_guest_path, validate_state_dir, validate_workspace,
+};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_BASE_IMAGE_URL: &str = "https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2";
+pub const DEFAULT_BASE_IMAGE_NAME: &str = "Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2";
+pub const DEFAULT_BASE_IMAGE_SHA256: &str =
+    "50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0";
+pub const DEFAULT_GUEST_USER: &str = "ryan";
+pub const DEFAULT_VIRTIOFS_TAG: &str = "projects";
+pub const DEFAULT_OMP_VERSION: &str = "19.9.0";
+pub const DEFAULT_DEVCONTAINER_VERSION: &str = "0.93.0";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Profile {
+    pub workspace: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
+    pub guest_workspace: Option<PathBuf>,
+    pub ssh_port: u16,
+    pub cpus: u32,
+    pub ram_mb: u32,
+    pub disk_gib: u32,
+    pub guest_user: String,
+    pub guest_uid: u32,
+    pub base_image_url: String,
+    pub base_image_name: String,
+    pub base_image_sha256: String,
+    pub harness: String,
+    pub omp_version: String,
+    pub devcontainer_version: String,
+    pub ssh_key: Option<PathBuf>,
+    pub ssh_alias: Option<String>,
+    pub forward_env: Vec<String>,
+    pub virtiofs_tag: String,
+    pub qemu_binary: String,
+    pub qemu_img_binary: String,
+    pub virtiofsd_binary: String,
+    pub xorriso_binary: String,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            workspace: None,
+            state_dir: None,
+            guest_workspace: None,
+            ssh_port: 2222,
+            cpus: 4,
+            ram_mb: 6144,
+            disk_gib: 100,
+            guest_user: DEFAULT_GUEST_USER.to_string(),
+            guest_uid: 1000,
+            base_image_url: DEFAULT_BASE_IMAGE_URL.to_string(),
+            base_image_name: DEFAULT_BASE_IMAGE_NAME.to_string(),
+            base_image_sha256: DEFAULT_BASE_IMAGE_SHA256.to_string(),
+            harness: "omp".to_string(),
+            omp_version: DEFAULT_OMP_VERSION.to_string(),
+            devcontainer_version: DEFAULT_DEVCONTAINER_VERSION.to_string(),
+            ssh_key: None,
+            ssh_alias: None,
+            forward_env: vec!["OPENROUTER_API_KEY".to_string()],
+            virtiofs_tag: DEFAULT_VIRTIOFS_TAG.to_string(),
+            qemu_binary: "qemu-system-x86_64".to_string(),
+            qemu_img_binary: "qemu-img".to_string(),
+            virtiofsd_binary: "/usr/libexec/virtiofsd".to_string(),
+            xorriso_binary: "xorriso".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub default_profile: Option<String>,
+    pub profiles: BTreeMap<String, Profile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshKey {
+    pub identity: PathBuf,
+    pub public_key: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedProfile {
+    pub name: String,
+    pub workspace: PathBuf,
+    pub guest_workspace: PathBuf,
+    pub state_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub base_image_url: String,
+    pub base_image_name: String,
+    pub base_image_sha256: String,
+    pub base_image_path: PathBuf,
+    pub disk_path: PathBuf,
+    pub seed_iso_path: PathBuf,
+    pub user_data_path: PathBuf,
+    pub meta_data_path: PathBuf,
+    pub logs_dir: PathBuf,
+    pub console_log_path: PathBuf,
+    pub virtiofsd_log_path: PathBuf,
+    pub virtiofs_sock_path: PathBuf,
+    pub qmp_sock_path: PathBuf,
+    pub qemu_pidfile_path: PathBuf,
+    pub known_hosts_path: PathBuf,
+    pub lock_file_path: PathBuf,
+    pub ssh_key: SshKey,
+    pub ssh_alias: String,
+    pub forward_env: Vec<String>,
+    pub ssh_port: u16,
+    pub cpus: u32,
+    pub ram_mb: u32,
+    pub disk_gib: u32,
+    pub guest_user: String,
+    pub guest_uid: u32,
+    pub harness: String,
+    pub omp_version: String,
+    pub devcontainer_version: String,
+    pub virtiofs_tag: String,
+    pub qemu_binary: String,
+    pub qemu_img_binary: String,
+    pub virtiofsd_binary: String,
+    pub xorriso_binary: String,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path).with_context(|| {
+            format!(
+                "reading config {} (create it with at least one [profiles.<name>] entry)",
+                path.display()
+            )
+        })?;
+        Self::parse(&contents).with_context(|| format!("parsing config {}", path.display()))
+    }
+
+    pub fn parse(contents: &str) -> Result<Self> {
+        let config: Config = toml::from_str(contents)?;
+        if config.profiles.is_empty() {
+            bail!("config has no [profiles.<name>] entries");
+        }
+        if let Some(default) = &config.default_profile
+            && !config.profiles.contains_key(default)
+        {
+            bail!("default_profile '{default}' does not exist in profiles");
+        }
+        Ok(config)
+    }
+
+    pub fn select(&self, requested: Option<&str>) -> Result<(&str, &Profile)> {
+        let name = if let Some(name) = requested {
+            name.to_string()
+        } else if let Some(name) = &self.default_profile {
+            name.clone()
+        } else if self.profiles.len() == 1 {
+            self.profiles.keys().next().expect("non-empty").clone()
+        } else {
+            bail!(
+                "no profile selected; use --profile <name> or set default_profile (available: {})",
+                self.profile_names()
+            );
+        };
+
+        let (key, profile) = self.profiles.get_key_value(&name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown profile '{name}' (available: {})",
+                self.profile_names()
+            )
+        })?;
+        Ok((key.as_str(), profile))
+    }
+
+    fn profile_names(&self) -> String {
+        self.profiles.keys().cloned().collect::<Vec<_>>().join(", ")
+    }
+}
+
+impl ResolvedProfile {
+    pub fn new(name: &str, profile: &Profile, paths: &Paths) -> Result<Self> {
+        validate_profile_name(name)?;
+
+        let workspace = profile
+            .workspace
+            .as_ref()
+            .with_context(|| format!("profile '{name}' is missing workspace"))?;
+        let workspace = expand_user_path(&paths.home, workspace)?;
+        validate_workspace(&paths.home, &workspace)?;
+
+        let state_dir = match &profile.state_dir {
+            Some(path) => expand_user_path(&paths.home, path)?,
+            None => paths.profiles_state_dir().join(name),
+        };
+        validate_state_dir(&paths.home, &state_dir)?;
+        if state_dir == workspace
+            || state_dir.starts_with(&workspace)
+            || workspace.starts_with(&state_dir)
+        {
+            bail!(
+                "profile '{name}': workspace and state_dir must not contain each other ({} vs {})",
+                workspace.display(),
+                state_dir.display()
+            );
+        }
+
+        let guest_workspace = match &profile.guest_workspace {
+            Some(path) => {
+                validate_guest_path(path)?;
+                path.clone()
+            }
+            None => {
+                let name = workspace.file_name().with_context(|| {
+                    format!("workspace has no directory name: {}", workspace.display())
+                })?;
+                PathBuf::from(format!(
+                    "/home/{}/{}",
+                    profile.guest_user,
+                    name.to_string_lossy()
+                ))
+            }
+        };
+        validate_guest_path(&guest_workspace)?;
+
+        validate_positive(profile, name)?;
+        validate_base_image_name(&profile.base_image_name)?;
+        validate_sha256(&profile.base_image_sha256, name)?;
+        validate_tag(&profile.virtiofs_tag, name)?;
+        if let Some(alias) = &profile.ssh_alias {
+            validate_ssh_alias(alias, name)?;
+        }
+        validate_non_empty(&profile.guest_user, "guest_user", name)?;
+        validate_non_empty(&profile.harness, "harness", name)?;
+        validate_non_empty(&profile.omp_version, "omp_version", name)?;
+        validate_non_empty(&profile.devcontainer_version, "devcontainer_version", name)?;
+        validate_non_empty(&profile.base_image_url, "base_image_url", name)?;
+        validate_non_empty(&profile.qemu_binary, "qemu_binary", name)?;
+        validate_non_empty(&profile.qemu_img_binary, "qemu_img_binary", name)?;
+        validate_non_empty(&profile.virtiofsd_binary, "virtiofsd_binary", name)?;
+        validate_non_empty(&profile.xorriso_binary, "xorriso_binary", name)?;
+
+        let ssh_key = discover_ssh_key(&paths.home, profile.ssh_key.as_deref())?;
+        for env_name in &profile.forward_env {
+            validate_env_name(env_name, name)?;
+        }
+        validate_username(&profile.guest_user, name)?;
+        validate_version(&profile.omp_version, "omp_version", name)?;
+        validate_version(&profile.devcontainer_version, "devcontainer_version", name)?;
+
+        let ssh_alias = profile
+            .ssh_alias
+            .clone()
+            .unwrap_or_else(|| format!("alcove-{name}"));
+        let runtime_dir = paths.runtime_dir.join(format!("alcove-{name}"));
+        let base_image_path = paths.images_dir().join(&profile.base_image_name);
+        let disk_path = state_dir.join("disk.qcow2");
+        let seed_iso_path = state_dir.join("seed.iso");
+        let user_data_path = state_dir.join("user-data");
+        let meta_data_path = state_dir.join("meta-data");
+        let logs_dir = state_dir.join("logs");
+        let console_log_path = logs_dir.join("console.log");
+        let virtiofsd_log_path = logs_dir.join("virtiofsd.log");
+        let virtiofs_sock_path = runtime_dir.join("virtiofs.sock");
+        let qmp_sock_path = runtime_dir.join("qmp.sock");
+        let qemu_pidfile_path = runtime_dir.join("qemu.pid");
+        let known_hosts_path = state_dir.join("known_hosts");
+        let lock_file_path = state_dir.join(".lock");
+
+        Ok(Self {
+            name: name.to_string(),
+            workspace,
+            guest_workspace,
+            state_dir,
+            runtime_dir,
+            base_image_url: profile.base_image_url.clone(),
+            base_image_name: profile.base_image_name.clone(),
+            base_image_sha256: profile.base_image_sha256.clone(),
+            base_image_path,
+            disk_path,
+            seed_iso_path,
+            user_data_path,
+            meta_data_path,
+            logs_dir,
+            console_log_path,
+            virtiofsd_log_path,
+            virtiofs_sock_path,
+            qmp_sock_path,
+            qemu_pidfile_path,
+            known_hosts_path,
+            lock_file_path,
+            ssh_key,
+            ssh_alias,
+            forward_env: profile.forward_env.clone(),
+            ssh_port: profile.ssh_port,
+            cpus: profile.cpus,
+            ram_mb: profile.ram_mb,
+            disk_gib: profile.disk_gib,
+            guest_user: profile.guest_user.clone(),
+            guest_uid: profile.guest_uid,
+            harness: profile.harness.clone(),
+            omp_version: profile.omp_version.clone(),
+            devcontainer_version: profile.devcontainer_version.clone(),
+            virtiofs_tag: profile.virtiofs_tag.clone(),
+            qemu_binary: profile.qemu_binary.clone(),
+            qemu_img_binary: profile.qemu_img_binary.clone(),
+            virtiofsd_binary: profile.virtiofsd_binary.clone(),
+            xorriso_binary: profile.xorriso_binary.clone(),
+        })
+    }
+
+    pub fn unit_name(&self) -> String {
+        format!("alcove@{}.service", self.name)
+    }
+
+    pub fn ssh_config_block(&self) -> String {
+        format!(
+            "Host {}\n    HostName 127.0.0.1\n    Port {}\n    User {}\n    IdentityFile {}\n    IdentitiesOnly yes\n    UserKnownHostsFile {}\n    StrictHostKeyChecking accept-new\n",
+            self.ssh_alias,
+            self.ssh_port,
+            self.guest_user,
+            self.ssh_key.identity.display(),
+            self.known_hosts_path.display()
+        )
+    }
+}
+
+fn validate_profile_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 64
+        || name.starts_with('.')
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        bail!("invalid profile name '{name}': use 1-64 ASCII letters, digits, '-' or '_'");
+    }
+    Ok(())
+}
+
+fn validate_positive(profile: &Profile, name: &str) -> Result<()> {
+    if profile.ssh_port == 0 {
+        bail!("profile '{name}': ssh_port must be non-zero");
+    }
+    if profile.cpus == 0 {
+        bail!("profile '{name}': cpus must be > 0");
+    }
+    if profile.ram_mb < 256 {
+        bail!("profile '{name}': ram_mb must be at least 256");
+    }
+    if profile.disk_gib < 5 {
+        bail!("profile '{name}': disk_gib must be at least 5");
+    }
+    Ok(())
+}
+
+fn validate_base_image_name(name: &str) -> Result<()> {
+    let path = Path::new(name);
+    if name.is_empty()
+        || path.file_name().is_none()
+        || path.file_name().and_then(|n| n.to_str()) != Some(name)
+        || name == "."
+        || name == ".."
+    {
+        bail!("base_image_name must be a plain file name: {name}");
+    }
+    Ok(())
+}
+
+fn validate_sha256(sha: &str, profile: &str) -> Result<()> {
+    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("profile '{profile}': base_image_sha256 must be 64 hex characters");
+    }
+    Ok(())
+}
+
+fn validate_ssh_alias(alias: &str, profile: &str) -> Result<()> {
+    if alias.is_empty()
+        || !alias
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        bail!("profile '{profile}': ssh_alias must match [A-Za-z0-9._-]+");
+    }
+    Ok(())
+}
+
+fn validate_tag(tag: &str, profile: &str) -> Result<()> {
+    if tag.is_empty()
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        bail!("profile '{profile}': virtiofs_tag must match [A-Za-z0-9._-]+");
+    }
+    Ok(())
+}
+
+fn validate_username(value: &str, profile: &str) -> Result<()> {
+    if value.is_empty()
+        || !value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        bail!("profile '{profile}': invalid guest_user '{value}'");
+    }
+    Ok(())
+}
+
+fn validate_version(value: &str, field: &str, profile: &str) -> Result<()> {
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        bail!("profile '{profile}': invalid {field} '{value}'");
+    }
+    Ok(())
+}
+
+fn validate_env_name(value: &str, profile: &str) -> Result<()> {
+    if value.is_empty()
+        || !value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        bail!("profile '{profile}': invalid environment variable name '{value}'");
+    }
+    Ok(())
+}
+
+fn validate_non_empty(value: &str, field: &str, profile: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("profile '{profile}': {field} must not be empty");
+    }
+    Ok(())
+}
+
+pub fn discover_ssh_key(home: &Path, override_path: Option<&Path>) -> Result<SshKey> {
+    if let Some(path) = override_path {
+        let path = expand_user_path(home, path)?;
+        let (identity, public_key) = if path.extension().is_some_and(|e| e == "pub") {
+            let identity = path.with_extension("");
+            (identity, path)
+        } else {
+            let public_key = PathBuf::from(format!("{}.pub", path.display()));
+            (path, public_key)
+        };
+        if !identity.is_file() {
+            bail!("SSH identity key not found: {}", identity.display());
+        }
+        if !public_key.is_file() {
+            bail!("SSH public key not found: {}", public_key.display());
+        }
+        return Ok(SshKey {
+            identity,
+            public_key,
+        });
+    }
+
+    let ssh_dir = home.join(".ssh");
+    for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+        let identity = ssh_dir.join(name);
+        let public_key = ssh_dir.join(format!("{name}.pub"));
+        if identity.is_file() && public_key.is_file() {
+            return Ok(SshKey {
+                identity,
+                public_key,
+            });
+        }
+    }
+    bail!(
+        "no SSH key found in {} (looked for id_ed25519, id_ecdsa, id_rsa); set profile ssh_key",
+        ssh_dir.display()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn test_home() -> (TempDir, PathBuf, Paths) {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "private").unwrap();
+        fs::write(home.join(".ssh/id_ed25519.pub"), "public").unwrap();
+        let config_dir = home.join(".config/alcove");
+        let data_dir = home.join(".local/share/alcove");
+        let runtime_dir = home.join(".run");
+        let paths = Paths {
+            home: home.clone(),
+            config_dir,
+            data_dir,
+            runtime_dir,
+            systemd_user_dir: home.join(".config/systemd/user"),
+        };
+        (dir, home, paths)
+    }
+
+    fn basic_config(workspace: &str) -> String {
+        format!(
+            "default_profile = \"omp-dev\"\n\n[profiles.omp-dev]\nworkspace = \"{workspace}\"\n"
+        )
+    }
+
+    #[test]
+    fn parses_defaults_and_resolves_paths() {
+        let (_dir, home, paths) = test_home();
+        let config = Config::parse(&basic_config("~/projects/alcove")).unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        assert_eq!(name, "omp-dev");
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        assert_eq!(resolved.workspace, home.join("projects/alcove"));
+        assert_eq!(resolved.guest_workspace, PathBuf::from("/home/ryan/alcove"));
+        assert_eq!(resolved.ssh_port, 2222);
+        assert_eq!(resolved.cpus, 4);
+        assert_eq!(resolved.ram_mb, 6144);
+        assert_eq!(resolved.disk_gib, 100);
+        assert_eq!(resolved.ssh_key.identity, home.join(".ssh/id_ed25519"));
+        assert_eq!(
+            resolved.base_image_path,
+            paths.images_dir().join(DEFAULT_BASE_IMAGE_NAME)
+        );
+        assert_eq!(resolved.unit_name(), "alcove@omp-dev.service");
+    }
+
+    #[test]
+    fn rejects_unknown_profile_fields() {
+        let config = format!("{}bogus = true\n", basic_config("~/projects"));
+        assert!(Config::parse(&config).is_err());
+    }
+
+    #[test]
+    fn selects_single_profile_without_default() {
+        let (_dir, _home, _paths) = test_home();
+        let config = Config::parse("[profiles.only]\nworkspace = \"~/projects\"\n").unwrap();
+        assert_eq!(config.select(None).unwrap().0, "only");
+    }
+
+    #[test]
+    fn rejects_ambiguous_and_unknown_profiles() {
+        let two = "[profiles.a]\nworkspace = \"~/a\"\n[profiles.b]\nworkspace = \"~/b\"\n";
+        let config = Config::parse(two).unwrap();
+        assert!(config.select(None).is_err());
+        assert!(config.select(Some("a")).is_ok());
+        assert!(config.select(Some("nope")).is_err());
+    }
+
+    #[test]
+    fn rejects_unsafe_workspace_and_state_overlap() {
+        let (_dir, _home, paths) = test_home();
+        let config = Config::parse(&basic_config("~")).unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        assert!(ResolvedProfile::new(name, profile, &paths).is_err());
+
+        let overlap =
+            "[profiles.x]\nworkspace = \"~/projects\"\nstate_dir = \"~/projects/.state\"\n";
+        let config = Config::parse(overlap).unwrap();
+        let (name, profile) = config.select(Some("x")).unwrap();
+        assert!(ResolvedProfile::new(name, profile, &paths).is_err());
+    }
+
+    #[test]
+    fn validates_sha_and_tags() {
+        let (_dir, _home, paths) = test_home();
+        let bad_sha = "[profiles.x]\nworkspace = \"~/projects\"\nbase_image_sha256 = \"abc\"\n";
+        let config = Config::parse(bad_sha).unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        assert!(ResolvedProfile::new(name, profile, &paths).is_err());
+
+        let bad_tag = "[profiles.x]\nworkspace = \"~/projects\"\nvirtiofs_tag = \"a/b\"\n";
+        let config = Config::parse(bad_tag).unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        assert!(ResolvedProfile::new(name, profile, &paths).is_err());
+    }
+
+    #[test]
+    fn renders_ssh_config() {
+        let (_dir, home, paths) = test_home();
+        let config = Config::parse(&basic_config("~/projects/alcove")).unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        let output = resolved.ssh_config_block();
+        assert!(output.contains("Host alcove-omp-dev"));
+        assert!(output.contains(&format!(
+            "IdentityFile {}",
+            home.join(".ssh/id_ed25519").display()
+        )));
+        assert!(output.contains("Port 2222"));
+        assert!(output.contains("User ryan"));
+    }
+
+    #[test]
+    fn requires_ssh_key_unless_overridden() {
+        let (dir, home, _paths) = test_home();
+        fs::remove_file(home.join(".ssh/id_ed25519")).unwrap();
+        fs::remove_file(home.join(".ssh/id_ed25519.pub")).unwrap();
+        assert!(discover_ssh_key(&home, None).is_err());
+
+        let custom = dir.path().join("keys/work");
+        fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        fs::write(&custom, "private").unwrap();
+        fs::write(format!("{}.pub", custom.display()), "public").unwrap();
+        let key = discover_ssh_key(&home, Some(&custom)).unwrap();
+        assert_eq!(key.identity, custom);
+        assert_eq!(
+            key.public_key,
+            PathBuf::from(format!("{}.pub", custom.display()))
+        );
+    }
+
+    #[test]
+    fn profile_name_is_validated() {
+        assert!(validate_profile_name("omp-dev").is_ok());
+        assert!(validate_profile_name("omp_dev.1").is_err());
+        assert!(validate_profile_name("").is_err());
+        assert!(validate_profile_name("../x").is_err());
+    }
+}

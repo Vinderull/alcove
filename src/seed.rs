@@ -1,0 +1,174 @@
+use crate::config::ResolvedProfile;
+use crate::state::write_atomic;
+use anyhow::{Context, Result, bail};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+/// Render cloud-init user-data for a profile.
+pub fn render_user_data(profile: &ResolvedProfile) -> Result<String> {
+    let public_key = fs::read_to_string(&profile.ssh_key.public_key).with_context(|| {
+        format!(
+            "reading SSH public key {}",
+            profile.ssh_key.public_key.display()
+        )
+    })?;
+    let public_key = public_key.trim();
+    if public_key.is_empty() {
+        bail!(
+            "SSH public key {} is empty",
+            profile.ssh_key.public_key.display()
+        );
+    }
+
+    let guest_workspace = profile.guest_workspace.display();
+    let tag = &profile.virtiofs_tag;
+    let runcmd = format!(
+        "mkdir -p {guest_workspace}; grep -q '{tag} {guest_workspace} virtiofs' /etc/fstab || echo '{tag} {guest_workspace} virtiofs defaults,nofail,x-systemd.device-timeout=10s 0 0' >> /etc/fstab; mountpoint -q {guest_workspace} || mount -t virtiofs {tag} {guest_workspace} || true"
+    );
+
+    Ok(format!(
+        r#"#cloud-config
+hostname: {hostname}
+manage_etc_hosts: true
+users:
+  - name: {user}
+    uid: {uid}
+    gecos: {gecos}
+    shell: /bin/bash
+    groups: [wheel]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - {public_key}
+ssh_pwauth: false
+disable_root: true
+growpart:
+  mode: auto
+  devices: ['/']
+resize_rootfs: true
+package_update: false
+runcmd:
+  - [sh, -c, "{runcmd}"]
+"#,
+        hostname = profile.name,
+        user = profile.guest_user,
+        uid = profile.guest_uid,
+        gecos = profile.guest_user,
+        public_key = public_key,
+        runcmd = runcmd,
+    ))
+}
+
+pub fn render_meta_data(profile: &ResolvedProfile) -> String {
+    format!(
+        "instance-id: alcove-{name}-1\nlocal-hostname: {name}\n",
+        name = profile.name
+    )
+}
+
+/// Ensure user-data, meta-data, and the NoCloud seed ISO exist.
+pub fn ensure_seed(profile: &ResolvedProfile) -> Result<()> {
+    fs::create_dir_all(&profile.state_dir)
+        .with_context(|| format!("creating {}", profile.state_dir.display()))?;
+
+    let user_data = render_user_data(profile)?;
+    let meta_data = render_meta_data(profile);
+    write_if_changed(&profile.user_data_path, user_data.as_bytes(), 0o600)?;
+    write_if_changed(&profile.meta_data_path, meta_data.as_bytes(), 0o600)?;
+
+    let needs_iso = !profile.seed_iso_path.is_file()
+        || mtime(&profile.user_data_path)? > mtime(&profile.seed_iso_path)?
+        || mtime(&profile.meta_data_path)? > mtime(&profile.seed_iso_path)?;
+    if !needs_iso {
+        return Ok(());
+    }
+
+    let state_dir = &profile.state_dir;
+    let output = Command::new(&profile.xorriso_binary)
+        .current_dir(state_dir)
+        .args([
+            "-as",
+            "mkisofs",
+            "-output",
+            profile
+                .seed_iso_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("seed.iso"),
+            "-volid",
+            "cidata",
+            "-joliet",
+            "-rock",
+            "user-data",
+            "meta-data",
+        ])
+        .output()
+        .with_context(|| format!("running {}", profile.xorriso_binary))?;
+    if !output.status.success() {
+        bail!(
+            "{} failed creating {}: {}",
+            profile.xorriso_binary,
+            profile.seed_iso_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    if !profile.seed_iso_path.is_file() {
+        bail!(
+            "seed ISO was not created: {}",
+            profile.seed_iso_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn write_if_changed(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
+    if fs::read(path).is_ok_and(|existing| existing == contents) {
+        return Ok(());
+    }
+    write_atomic(path, contents, Some(mode))
+}
+
+fn mtime(path: &Path) -> Result<std::time::SystemTime> {
+    fs::metadata(path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .modified()
+        .with_context(|| format!("mtime {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_data_is_stable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "private").unwrap();
+        fs::write(
+            home.join(".ssh/id_ed25519.pub"),
+            "ssh-ed25519 AAAATEST test@example\n",
+        )
+        .unwrap();
+        let paths = crate::paths::Paths {
+            home: home.clone(),
+            config_dir: home.join(".config/alcove"),
+            data_dir: home.join(".local/share/alcove"),
+            runtime_dir: home.join(".run"),
+            systemd_user_dir: home.join(".config/systemd/user"),
+        };
+        let config =
+            crate::config::Config::parse("[profiles.dev]\nworkspace = \"~/projects/demo\"\n")
+                .unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        let meta = render_meta_data(&resolved);
+        assert!(meta.contains("instance-id: alcove-dev-1"));
+        let user_data = render_user_data(&resolved).unwrap();
+        assert!(user_data.contains("users:\n  - name: ryan\n    uid: 1000\n"));
+        assert!(user_data.contains("ssh-ed25519 AAAATEST test@example"));
+        assert!(user_data.contains("/home/ryan/demo"));
+        assert!(user_data.contains("mount -t virtiofs projects /home/ryan/demo"));
+    }
+}
