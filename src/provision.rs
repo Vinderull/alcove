@@ -1,4 +1,5 @@
 use crate::config::ResolvedProfile;
+use crate::datapath::sanitize_for_display;
 use crate::recipes::{self, shell_quote};
 use crate::ssh;
 use anyhow::{Context, Result, bail};
@@ -41,7 +42,7 @@ pub fn kernel_reboot_pending(profile: &ResolvedProfile) -> Result<bool> {
     if !output.status.success() {
         bail!(
             "checking guest kernel version failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            sanitize_for_display(&output.stderr).trim()
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim() == "reboot")
@@ -79,12 +80,14 @@ exit 1
         let stdout = String::from_utf8_lossy(&output.stdout);
         let text = stdout.trim();
         if let Some(detail) = text.strip_prefix("failed:") {
+            let detail = sanitize_for_display(detail.trim().as_bytes());
             bail!(
                 "cloud-init provisioning failed: {}\nRun `alcove logs` or `alcove console` for guest output.",
                 detail.trim()
             );
         }
         if let Some(detail) = text.strip_prefix("cloud-init-error:") {
+            let detail = sanitize_for_display(detail.trim().as_bytes());
             bail!(
                 "cloud-init failed: {}\nRun `alcove logs` or `alcove console` for guest output.",
                 detail.trim()

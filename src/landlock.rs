@@ -1,4 +1,4 @@
-use crate::config::ResolvedProfile;
+use crate::config::{ResolvedProfile, WorkspaceMode};
 use anyhow::{Context, Result};
 use landlock::{
     ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, LandlockStatus, NetPort,
@@ -51,9 +51,11 @@ fn write_dirs(profile: &ResolvedProfile) -> Vec<PathBuf> {
     let mut dirs = vec![
         profile.state_dir.clone(),
         profile.runtime_dir.clone(),
-        profile.workspace.clone(),
         PathBuf::from("/tmp"),
     ];
+    if profile.workspace_mode == WorkspaceMode::Shared {
+        dirs.push(profile.workspace.clone());
+    }
     if let Some(images_dir) = profile.base_image_path.parent() {
         dirs.push(images_dir.to_path_buf());
     }
@@ -65,6 +67,9 @@ fn write_dirs(profile: &ResolvedProfile) -> Vec<PathBuf> {
 fn mountpoint_ancestors(profile: &ResolvedProfile) -> Vec<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let mut out = Vec::new();
+    if profile.workspace_mode != WorkspaceMode::Shared {
+        return out;
+    }
     let mut current = profile.workspace.as_path();
     while let Some(parent) = current.parent() {
         let (Ok(cur_meta), Ok(parent_meta)) = (current.metadata(), parent.metadata()) else {
@@ -312,10 +317,45 @@ mod tests {
             runtime_dir: home.join(".run"),
             systemd_user_dir: home.join(".config/systemd/user"),
         };
-        let config = Config::parse("[profiles.dev]\nworkspace = \"~/projects/demo\"\n").unwrap();
+        let config = Config::parse(
+            "[profiles.dev]\nworkspace_mode = \"shared\"\nworkspace = \"~/projects/demo\"\n",
+        )
+        .unwrap();
         let (name, profile) = config.select(None).unwrap();
         std::mem::forget(dir);
         ResolvedProfile::new(name, profile, &paths).unwrap()
+    }
+
+    fn seed_profile() -> ResolvedProfile {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "private").unwrap();
+        fs::write(home.join(".ssh/id_ed25519.pub"), "public").unwrap();
+        let paths = Paths {
+            home: home.clone(),
+            config_dir: home.join(".config/alcove"),
+            data_dir: home.join(".local/share/alcove"),
+            runtime_dir: home.join(".run"),
+            systemd_user_dir: home.join(".config/systemd/user"),
+        };
+        let config = Config::parse(
+            "[profiles.dev]\nworkspace_mode = \"seed\"\nworkspace = \"~/projects/demo\"\n",
+        )
+        .unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        std::mem::forget(dir);
+        ResolvedProfile::new(name, profile, &paths).unwrap()
+    }
+
+    #[test]
+    fn seed_policy_omits_workspace_rules() {
+        let profile = seed_profile();
+        let write = write_dirs(&profile);
+        assert!(write.contains(&profile.state_dir));
+        assert!(write.contains(&profile.runtime_dir));
+        assert!(!write.contains(&profile.workspace));
+        assert!(mountpoint_ancestors(&profile).is_empty());
     }
 
     #[test]

@@ -66,6 +66,28 @@ pub enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Apply reviewed guest changes onto the host (workspace_mode = "seed" only)
+    Collect {
+        /// Host directory receiving the changes (default: current directory)
+        #[arg(long)]
+        dest: Option<PathBuf>,
+        /// Verify the patch applies cleanly without writing anything
+        #[arg(long)]
+        check: bool,
+        /// Print the full patch before asking for confirmation
+        #[arg(long)]
+        patch: bool,
+        /// Apply without interactive confirmation
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Stream committed host-workspace updates into the seeded guest repo (seed mode)
+    Sync,
+    /// Delete and re-push the guest workspace snapshot (seed mode; destructive)
+    Reseed {
+        #[arg(long)]
+        yes: bool,
+    },
     /// Print a Host block for ~/.ssh/config (VS Code Remote-SSH)
     SshConfig,
     /// Internal service entrypoint run by systemd
@@ -93,6 +115,31 @@ mod tests {
                 command: vec!["omp".into(), "-p".into(), "hello".into()]
             }
         );
+    }
+
+    #[test]
+    fn parses_collect_flags() {
+        let cli = Cli::try_parse_from([
+            "alcove", "collect", "--dest", "/tmp/x", "--check", "--patch",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.command,
+            Command::Collect {
+                dest: Some(PathBuf::from("/tmp/x")),
+                check: true,
+                patch: true,
+                yes: false,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_sync_and_reseed() {
+        let cli = Cli::try_parse_from(["alcove", "sync"]).unwrap();
+        assert_eq!(cli.command, Command::Sync);
+        let cli = Cli::try_parse_from(["alcove", "reseed", "--yes"]).unwrap();
+        assert_eq!(cli.command, Command::Reseed { yes: true });
     }
 
     #[test]

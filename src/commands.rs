@@ -1,9 +1,10 @@
 use crate::cli::{Cli, Command};
-use crate::config::{Config, ResolvedProfile};
+use crate::cloudinit;
+use crate::config::{Config, ResolvedProfile, WorkspaceMode};
+use crate::datapath;
 use crate::paths::Paths;
 use crate::provision;
 use crate::qmp::QmpClient;
-use crate::seed;
 use crate::ssh;
 use crate::state::StateLock;
 use crate::systemd;
@@ -52,6 +53,14 @@ pub fn run() -> Result<()> {
         Command::Enable => cmd_enable(&resolved, &paths),
         Command::Disable => cmd_disable(&resolved, &paths),
         Command::Destroy { yes } => cmd_destroy(&resolved, &paths, *yes),
+        Command::Collect {
+            dest,
+            check,
+            patch,
+            yes,
+        } => datapath::collect(&resolved, dest.as_deref(), *check, *patch, *yes),
+        Command::Sync => datapath::sync_host_commits(&resolved),
+        Command::Reseed { yes } => datapath::reseed(&resolved, *yes),
     }
 }
 
@@ -92,7 +101,9 @@ fn cmd_up_once(profile: &ResolvedProfile, paths: &Paths) -> Result<()> {
     if !ssh::wait_ready(profile, Duration::from_secs(90)) {
         let console = fs::read_to_string(&profile.console_log_path).unwrap_or_default();
         if !console.trim().is_empty() {
-            let tail: Vec<&str> = console.lines().rev().take(40).collect();
+            // Console bytes are guest-controlled serial output.
+            let sanitized = datapath::sanitize_for_display(console.as_bytes());
+            let tail: Vec<&str> = sanitized.lines().rev().take(40).collect();
             let tail: Vec<&str> = tail.into_iter().rev().collect();
             eprintln!("--- guest console tail ---\n{}", tail.join("\n"));
         }
@@ -107,6 +118,8 @@ fn cmd_up_once(profile: &ResolvedProfile, paths: &Paths) -> Result<()> {
             );
         }
     }
+    // Seed mode: snapshot the host workspace into the guest (idempotent).
+    datapath::ensure_workspace_seeded(profile)?;
     Ok(())
 }
 
@@ -146,7 +159,16 @@ fn cmd_status(profile: &ResolvedProfile) -> Result<()> {
         if active { "active" } else { "inactive" }
     );
     println!("profile:  {}", profile.name);
-    println!("workspace: {}", profile.workspace.display());
+    match profile.workspace_mode {
+        WorkspaceMode::Shared => {
+            println!("workspace: {} (live share)", profile.workspace.display())
+        }
+        WorkspaceMode::Seed => println!(
+            "seed:      {} -> {} (snapshot)",
+            profile.workspace.display(),
+            profile.guest_workspace.display()
+        ),
+    }
     println!("state:    {}", profile.state_dir.display());
     if ssh::is_ready(profile) {
         let output = ssh::run_output(
@@ -158,7 +180,8 @@ fn cmd_status(profile: &ResolvedProfile) -> Result<()> {
             ],
         )?;
         if output.status.success() {
-            print!("{}", String::from_utf8_lossy(&output.stdout));
+            // Guest command output: escape control characters before display.
+            print!("{}", datapath::sanitize_for_display(&output.stdout));
         }
     } else {
         println!("ssh:      not ready");
@@ -178,7 +201,8 @@ fn cmd_logs(profile: &ResolvedProfile, follow: bool) -> Result<()> {
         && output.status.success()
     {
         println!("=== unit journal ===");
-        print!("{}", String::from_utf8_lossy(&output.stdout));
+        // The unit journal can include daemon messages quoting guest data.
+        print!("{}", datapath::sanitize_for_display(&output.stdout));
     }
     println!("=== guest console ===");
     tail_file(&profile.console_log_path, 30)
@@ -195,15 +219,18 @@ fn tail_file(path: &Path, lines: usize) -> Result<()> {
     if !path.is_file() {
         bail!("no console log at {}", path.display());
     }
-    let status = ProcessCommand::new("tail")
+    let output = ProcessCommand::new("tail")
         .args(["-n", &lines.to_string()])
         .arg(path)
-        .status()
+        .output()
         .context("running tail")?;
-    if status.success() {
+    // Console bytes are guest-controlled: escape control characters before
+    // displaying them (same threat class as collect's review display).
+    print!("{}", datapath::sanitize_for_display(&output.stdout));
+    if output.status.success() {
         Ok(())
     } else {
-        bail!("tail exited with status {status}")
+        bail!("tail exited with status {}", output.status)
     }
 }
 
@@ -215,17 +242,25 @@ fn follow_logs(profile: &ResolvedProfile) -> Result<()> {
     let unit = profile.unit_name();
     let mut journal = ProcessCommand::new("journalctl")
         .args(["--user", "-u", &unit, "-n", "30", "-f", "--no-pager"])
-        .stdout(Stdio::inherit())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .context("starting journalctl")?;
     let mut console_tail = ProcessCommand::new("tail")
         .args(["-n", "100", "-f"])
         .arg(console)
-        .stdout(Stdio::inherit())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .context("starting tail")?;
+    // Journal (which can include daemon messages quoting guest data) and
+    // console bytes both render through the sanitizer.
+    if let Some(stdout) = journal.stdout.take() {
+        datapath::spawn_sanitized_pump(stdout);
+    }
+    if let Some(stdout) = console_tail.stdout.take() {
+        datapath::spawn_sanitized_pump(stdout);
+    }
     loop {
         if let Some(status) = journal.try_wait().context("waiting for journalctl")? {
             let _ = console_tail.kill();
@@ -251,11 +286,16 @@ fn tail_follow(path: &Path, lines: usize) -> Result<()> {
     if !path.is_file() {
         bail!("no console log at {}", path.display());
     }
-    let status = ProcessCommand::new("tail")
+    let mut child = ProcessCommand::new("tail")
         .args(["-n", &lines.to_string(), "-f"])
         .arg(path)
-        .status()
-        .context("running tail")?;
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("starting tail")?;
+    if let Some(stdout) = child.stdout.take() {
+        datapath::spawn_sanitized_pump(stdout);
+    }
+    let status = child.wait().context("waiting for tail")?;
     if status.success() {
         Ok(())
     } else {
@@ -285,7 +325,7 @@ fn cmd_destroy(profile: &ResolvedProfile, paths: &Paths, yes: bool) -> Result<()
             bail!("destroy requires confirmation; pass --yes for non-interactive use");
         }
         eprintln!(
-            "Destroy VM '{}' and delete {} (disk, seed, images, logs)? Host workspace {} is untouched. [y/N]",
+            "Destroy VM '{}' and delete {} (disk, seed, images, logs)? Host workspace {} is not deleted. [y/N]",
             profile.name,
             profile.state_dir.display(),
             profile.workspace.display()
@@ -335,7 +375,7 @@ fn cmd_provision(profile: &ResolvedProfile, paths: &Paths) -> Result<()> {
         println!("Restarting VM to rerun cloud-init provisioning...");
         cmd_down(profile)?;
     }
-    seed::bump_revision(profile)?;
+    cloudinit::bump_revision(profile)?;
     cmd_up(profile, paths)
 }
 
@@ -350,11 +390,24 @@ fn print_connection_info(profile: &ResolvedProfile) {
         "  VS Code:   Remote-SSH -> Host {} (see: alcove -p {} ssh-config)",
         profile.ssh_alias, profile.name
     );
-    println!(
-        "  workspace: {} -> {}",
-        profile.workspace.display(),
-        profile.guest_workspace.display()
-    );
+    match profile.workspace_mode {
+        WorkspaceMode::Shared => println!(
+            "  workspace: {} -> {} (live share)",
+            profile.workspace.display(),
+            profile.guest_workspace.display()
+        ),
+        WorkspaceMode::Seed => {
+            println!(
+                "  seed:      {} -> {} (snapshot at up; collect to return changes)",
+                profile.workspace.display(),
+                profile.guest_workspace.display()
+            );
+            println!(
+                "  collect:   alcove -p {} collect [--dest DIR]",
+                profile.name
+            );
+        }
+    }
 }
 
 fn init_tracing(verbosity: u8) {
