@@ -1,0 +1,89 @@
+name: Release
+
+# Builds the static musl release binary and publishes it as a GitHub Release.
+#
+# Triggered by pushing a `v*` tag. The integrity job refuses to produce
+# anything unless the tag is exactly "v" + the Cargo.toml package version and
+# resolves to the current remote `main` commit.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  integrity:
+    name: verify tag and version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check tag equals v + Cargo.toml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n '/^\[package\]$/,/^\[/s/^version = "\([^"]*\)"$/\1/p' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::Could not read a version from Cargo.toml"
+            exit 1
+          fi
+          expected="v$version"
+          if [ "$TAG" != "$expected" ]; then
+            echo "::error::Tag $TAG does not exactly match the Cargo.toml package version; expected $expected"
+            exit 1
+          fi
+
+      - name: Fetch current main
+        run: git fetch --depth=1 origin refs/heads/main:refs/remotes/origin/main
+
+      - name: Check tag resolves to current main
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            echo "::error::Tag ${{ github.ref_name }} does not resolve to the current origin/main commit; run 'git fetch origin main' and re-tag the latest main tip"
+            exit 1
+          fi
+
+  create:
+    name: create draft release
+    runs-on: ubuntu-24.04
+    needs: integrity
+    steps:
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          draft: true
+          generate_release_notes: true
+
+  publish:
+    name: build + upload
+    runs-on: ubuntu-24.04
+    needs: create
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: devcontainers/ci@513af61f4de4f75d37e4438f184ba4358f0fc1ca # v0.3.1900000450
+        with:
+          runCmd: just build-release
+          push: never
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          files: |
+            target/alcove-x86_64-unknown-linux-musl
+            target/alcove-x86_64-unknown-linux-musl.sha256
+          draft: true
+
+  publish-release:
+    name: publish release
+    runs-on: ubuntu-24.04
+    needs: publish
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Promote draft to published release
+        run: gh release edit "$GITHUB_REF_NAME" --repo "${{ github.repository }}" --draft=false

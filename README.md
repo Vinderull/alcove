@@ -153,6 +153,19 @@ CI runs the same checks through `.github/workflows/ci.yml` using
 `devcontainers/ci` and the recipes in `Justfile` (`just ci-test`, `just ci-lint`,
 `just ci-musl`, or `just ci`).
 
+## Releasing
+
+The release workflow (`.github/workflows/release.yml`) runs on pushed `v*` tags.
+It refuses to build unless the tag is exactly `v` + the `Cargo.toml` package
+version and resolves to the current `origin/main` commit, then builds the static
+musl binary in the devcontainer and publishes `alcove-x86_64-unknown-linux-musl`
+plus its `.sha256` checksum to a GitHub Release.
+
+```sh
+just release-check 0.1.0   # verify Cargo.toml version matches
+just release 0.1.0         # tag and push v0.1.0; workflow publishes the release
+```
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
