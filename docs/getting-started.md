@@ -129,8 +129,8 @@ On the first run Alcove:
 Cloud-init root provisioning upgrades Fedora packages and installs:
 
 - the non-sudo guest user (`wheel` removed, locked password, no `sudo` package)
-- a root-owned daily `alcove-security-updates.timer` running
-  `dnf -y upgrade --security`
+- Fedora's native `dnf5-automatic.timer` configured for security upgrades and
+  `reboot = when-needed`
 - rootless Podman and subuid/subgid mappings
 - the devcontainer CLI
 - the configured harness (OMP or hax) from a pinned GitHub release with
@@ -318,12 +318,16 @@ Common issues:
    The guest user intentionally has no `sudo`; use host-side `alcove update`
    instead.
 - **Fedora updates** - `alcove update` runs `dnf upgrade` as root during
-   cloud-init provisioning and reinstalls the pinned tooling. A newly installed
-   kernel becomes active on the next `alcove restart` or `alcove down && alcove up`.
-- **Automatic security updates** - the guest runs `dnf -y upgrade --security`
-  daily via `alcove-security-updates.timer` as root; `alcove update` remains
-  the full package/tooling upgrade path. Kernel updates install automatically
-  but are booted on the next restart.
+   cloud-init provisioning and reinstalls the pinned tooling. If a newer kernel
+   was installed, `alcove up`/`provision`/`update` perform one automatic restart
+   to boot it. The native security timer also reboots when Fedora reports it is
+   required.
+- **Automatic security updates** - Fedora's native `dnf5-automatic.timer`
+  applies security updates daily from
+  `/etc/dnf/automatic.conf.d/99-alcove.conf` (`upgrade_type = security`,
+  `reboot = when-needed`); `alcove update` remains the full package/tooling
+  upgrade path. `alcove status` shows the running/installed kernel, reboot
+  state, and timer enabled state.
 - **Landlock warning** - the VM continues without Landlock or with partial
   enforcement; this is intentional best-effort hardening.
 - **Network connections fail on a custom port** - Landlock network rules are

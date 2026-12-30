@@ -40,6 +40,8 @@ PrivatePIDs=yes\n\
 RestrictRealtime=yes\n\
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n\
 SystemCallArchitectures=native\n\
+SystemCallFilter=~@reboot @module @raw-io @swap @cpu-emulation @obsolete @debug\n\
+SystemCallErrorNumber=EPERM\n\
 \n\
 [Install]\n\
 WantedBy=default.target\n"
@@ -141,5 +143,9 @@ mod tests {
         assert!(home_unit.contains("ProtectKernelTunables=yes"));
         assert!(home_unit.contains("PrivatePIDs=yes"));
         assert!(unit.contains("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK"));
+        assert!(unit.contains(
+            "SystemCallFilter=~@reboot @module @raw-io @swap @cpu-emulation @obsolete @debug"
+        ));
+        assert!(unit.contains("SystemCallErrorNumber=EPERM"));
     }
 }

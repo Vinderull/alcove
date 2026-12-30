@@ -67,6 +67,22 @@ fn ensure_unit(paths: &Paths) -> Result<String> {
 }
 
 fn cmd_up(profile: &ResolvedProfile, paths: &Paths) -> Result<()> {
+    cmd_up_once(profile, paths)?;
+    if provision::kernel_reboot_pending(profile)? {
+        println!("Guest kernel update installed; restarting VM onto the new kernel...");
+        cmd_down(profile)?;
+        cmd_up_once(profile, paths)?;
+        if provision::kernel_reboot_pending(profile)? {
+            tracing::warn!(
+                "guest kernel still differs from the newest installed kernel after restart; run `alcove restart`"
+            );
+        }
+    }
+    print_connection_info(profile);
+    Ok(())
+}
+
+fn cmd_up_once(profile: &ResolvedProfile, paths: &Paths) -> Result<()> {
     let _lock = StateLock::acquire(&profile.lock_file_path)?;
     ensure_unit(paths)?;
     let unit = profile.unit_name();
@@ -91,7 +107,6 @@ fn cmd_up(profile: &ResolvedProfile, paths: &Paths) -> Result<()> {
             );
         }
     }
-    print_connection_info(profile);
     Ok(())
 }
 
@@ -139,7 +154,7 @@ fn cmd_status(profile: &ResolvedProfile) -> Result<()> {
             &[
                 "sh".to_string(),
                 "-c".to_string(),
-                "hostname; uptime".to_string(),
+                "hostname; uptime; printf 'kernel:   %s\\n' \"$(uname -r)\"; installed=$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\\n' kernel-core 2>/dev/null | sort -V | tail -n 1); if [ -n \"$installed\" ]; then printf 'kernel-installed: %s\\n' \"$installed\"; fi; if command -v needs-restarting >/dev/null 2>&1; then needs-restarting -r >/dev/null 2>&1; rc=$?; else rc=0; if [ -n \"$installed\" ] && [ \"$(uname -r)\" != \"$installed\" ]; then rc=1; fi; fi; if [ \"$rc\" -eq 1 ]; then printf 'reboot:   required (run alcove restart or alcove up)\\n'; else printf 'reboot:   not required\\n'; fi; if systemctl is-enabled dnf5-automatic.timer >/dev/null 2>&1; then printf 'security-updates: enabled\\n'; else printf 'security-updates: disabled\\n'; fi".to_string(),
             ],
         )?;
         if output.status.success() {
@@ -153,7 +168,7 @@ fn cmd_status(profile: &ResolvedProfile) -> Result<()> {
 
 fn cmd_logs(profile: &ResolvedProfile, follow: bool) -> Result<()> {
     if follow {
-        return tail_follow(&profile.console_log_path, 100);
+        return follow_logs(profile);
     }
     let unit = profile.unit_name();
     if let Ok(output) = ProcessCommand::new("journalctl")
@@ -180,14 +195,56 @@ fn tail_file(path: &Path, lines: usize) -> Result<()> {
     if !path.is_file() {
         bail!("no console log at {}", path.display());
     }
-    let contents =
-        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let all: Vec<&str> = contents.lines().collect();
-    let start = all.len().saturating_sub(lines);
-    for line in &all[start..] {
-        println!("{line}");
+    let status = ProcessCommand::new("tail")
+        .args(["-n", &lines.to_string()])
+        .arg(path)
+        .status()
+        .context("running tail")?;
+    if status.success() {
+        Ok(())
+    } else {
+        bail!("tail exited with status {status}")
     }
-    Ok(())
+}
+
+fn follow_logs(profile: &ResolvedProfile) -> Result<()> {
+    let console = &profile.console_log_path;
+    if !console.is_file() {
+        bail!("no console log at {}", console.display());
+    }
+    let unit = profile.unit_name();
+    let mut journal = ProcessCommand::new("journalctl")
+        .args(["--user", "-u", &unit, "-n", "30", "-f", "--no-pager"])
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("starting journalctl")?;
+    let mut console_tail = ProcessCommand::new("tail")
+        .args(["-n", "100", "-f"])
+        .arg(console)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("starting tail")?;
+    loop {
+        if let Some(status) = journal.try_wait().context("waiting for journalctl")? {
+            let _ = console_tail.kill();
+            let _ = console_tail.wait();
+            if status.success() {
+                return Ok(());
+            }
+            bail!("journalctl exited with status {status}");
+        }
+        if let Some(status) = console_tail.try_wait().context("waiting for tail")? {
+            let _ = journal.kill();
+            let _ = journal.wait();
+            if status.success() {
+                return Ok(());
+            }
+            bail!("tail exited with status {status}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn tail_follow(path: &Path, lines: usize) -> Result<()> {
