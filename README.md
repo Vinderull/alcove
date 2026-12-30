@@ -124,7 +124,7 @@ workspace = "~/projects"
 ssh_alias = "omp-vm" # optional; defaults to "alcove-<profile>"
 ssh_port = 2222
 cpus = 4
-ram_mb = 6144
+ram_mb = 4096
 disk_gib = 40
 ```
 
