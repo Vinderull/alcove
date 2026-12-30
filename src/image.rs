@@ -24,6 +24,7 @@ pub fn ensure_base_image(profile: &ResolvedProfile) -> Result<()> {
     let result = (|| -> Result<()> {
         let output = Command::new("curl")
             .args([
+                "-q",
                 "--fail",
                 "--location",
                 "--silent",

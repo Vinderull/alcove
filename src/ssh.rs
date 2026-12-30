@@ -6,10 +6,15 @@ use std::time::{Duration, Instant};
 
 pub fn common_args(profile: &ResolvedProfile, batch_mode: bool, tty: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
+        "-F".into(),
+        "/dev/null".into(),
         "-p".into(),
         profile.ssh_port.to_string().into(),
         "-o".into(),
         format!("User={}", profile.guest_user).into(),
+        // Do not disable the host agent: passphrase-protected keys may only be
+        // usable through it. IdentitiesOnly keeps the explicit -i identity
+        // authoritative for authentication.
         "-o".into(),
         "IdentitiesOnly=yes".into(),
         "-i".into(),
@@ -18,6 +23,8 @@ pub fn common_args(profile: &ResolvedProfile, batch_mode: bool, tty: bool) -> Ve
         "StrictHostKeyChecking=accept-new".into(),
         "-o".into(),
         format!("UserKnownHostsFile={}", profile.known_hosts_path.display()).into(),
+        "-o".into(),
+        "GlobalKnownHostsFile=/dev/null".into(),
         "-o".into(),
         "LogLevel=ERROR".into(),
         "-o".into(),
@@ -94,7 +101,7 @@ fn append_remote_command(cmd: &mut Command, command: &[String]) {
 
 /// Run a remote command without a TTY and capture its output.
 pub fn run_output(profile: &ResolvedProfile, command: &[String]) -> Result<Output> {
-    let mut cmd = ssh_command(profile, false, false);
+    let mut cmd = ssh_command(profile, true, false);
     append_remote_command(&mut cmd, command);
     cmd.stdin(Stdio::null());
     cmd.output().context("running ssh")
@@ -105,4 +112,41 @@ pub fn run_interactive(profile: &ResolvedProfile, command: &[String]) -> Result<
     let mut cmd = ssh_command(profile, false, true);
     append_remote_command(&mut cmd, command);
     cmd.status().context("running ssh")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, ResolvedProfile};
+    use crate::paths::Paths;
+    use std::fs;
+
+    #[test]
+    fn common_args_disable_host_ssh_configuration() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "private").unwrap();
+        fs::write(home.join(".ssh/id_ed25519.pub"), "public").unwrap();
+        let paths = Paths {
+            home: home.clone(),
+            config_dir: home.join(".config/alcove"),
+            data_dir: home.join(".local/share/alcove"),
+            runtime_dir: home.join(".run"),
+            systemd_user_dir: home.join(".config/systemd/user"),
+        };
+        let config = Config::parse("[profiles.dev]\nworkspace = \"~/projects/demo\"\n").unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
+        let args: Vec<String> = common_args(&resolved, true, false)
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|pair| pair == ["-F", "/dev/null"]));
+        assert!(
+            args.iter()
+                .any(|arg| arg == "GlobalKnownHostsFile=/dev/null")
+        );
+        assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
+    }
 }
