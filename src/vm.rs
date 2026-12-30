@@ -110,8 +110,9 @@ pub fn qemu_args(profile: &ResolvedProfile) -> Vec<OsString> {
         &profile.name,
         "-machine",
         "q35,accel=kvm",
+        "-nodefaults",
         "-cpu",
-        "host",
+        "host,-vmx,-svm",
         "-smp",
         &profile.cpus.to_string(),
         "-m",
@@ -137,7 +138,11 @@ pub fn qemu_args(profile: &ResolvedProfile) -> Vec<OsString> {
             "vhost-user-fs-pci,chardev=char0,tag={}",
             profile.virtiofs_tag
         ),
+        "-sandbox",
+        "on,obsolete=deny,spawn=deny,resourcecontrol=deny",
         "-display",
+        "none",
+        "-vga",
         "none",
         "-serial",
         &format!("file:{console}"),
@@ -181,9 +186,9 @@ pub fn run(profile: &ResolvedProfile) -> Result<()> {
     cleanup_runtime_files(profile);
 
     // passt needs to write /proc/<pid>/uid_map while setting up its user
-    // namespace, so it gets only the network Landlock policy; QEMU/virtiofsd
-    // inherit the full filesystem/network/scope policy below.
-    let _passt_network_landlock = crate::landlock::apply_network_only(profile);
+    // namespace, so this first ruleset permits /proc writes; QEMU/virtiofsd
+    // inherit a second, stricter filesystem/network/scope ruleset below.
+    let _passt_landlock = crate::landlock::apply_passt(profile);
 
     let passt_sock = passt_socket_path(profile);
     let passt_forward = format!("127.0.0.1/{0}:22", profile.ssh_port);
@@ -369,7 +374,10 @@ mod tests {
             .collect();
         let joined = args.join(" ");
         assert!(joined.contains("-machine q35,accel=kvm"));
-        assert!(joined.contains("-cpu host"));
+        assert!(joined.contains("-nodefaults"));
+        assert!(joined.contains("-vga none"));
+        assert!(joined.contains("-cpu host,-vmx,-svm"));
+        assert!(joined.contains("-sandbox on,obsolete=deny,spawn=deny,resourcecontrol=deny"));
         assert!(joined.contains("-smp 2"));
         assert!(joined.contains("-m 4096M"));
         assert!(joined.contains("stream,id=net0,server=off,addr.type=unix,addr.path="));
@@ -378,6 +386,11 @@ mod tests {
         assert!(joined.contains("memory-backend-memfd,id=mem,size=4096M,share=on"));
         assert!(joined.contains(&profile.disk_path.display().to_string()));
         assert!(joined.contains(&profile.seed_iso_path.display().to_string()));
+        assert!(!joined.contains("vhost-net"));
+        assert!(!joined.contains("usb"));
+        assert!(!joined.contains("virtio-gpu"));
+        assert!(!joined.contains("e1000"));
+        assert!(!joined.contains("rtl8139"));
     }
 
     #[test]

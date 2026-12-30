@@ -56,7 +56,7 @@ test -x /usr/local/bin/with-dev
 echo "with-dev: present"
 systemctl --user is-active --quiet podman.socket
 echo "podman.socket: active"
-systemctl is-enabled --quiet alcove-security-updates.timer
+systemctl is-enabled --quiet dnf5-automatic.timer
 echo "security update timer: enabled"
 candidates="${ALCOVE_SMOKE_HARNESS:-omp hax}"
 harness_ok=""

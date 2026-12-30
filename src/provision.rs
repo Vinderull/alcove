@@ -30,6 +30,23 @@ pub fn is_provisioned(profile: &ResolvedProfile) -> Result<bool> {
     Ok(output.status.success())
 }
 
+/// Return true when Fedora needs-restarting reports a reboot is required (with
+/// a running-vs-installed kernel fallback).
+pub fn kernel_reboot_pending(profile: &ResolvedProfile) -> Result<bool> {
+    let check = "if command -v needs-restarting >/dev/null 2>&1; then needs-restarting -r >/dev/null 2>&1; rc=$?; if [ \"$rc\" -eq 1 ]; then printf 'reboot\\n'; exit 0; fi; if [ \"$rc\" -eq 0 ]; then printf 'current\\n'; exit 0; fi; fi; running=$(uname -r); latest=$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\\n' kernel-core 2>/dev/null | sort -V | tail -n 1); if [ -n \"$latest\" ] && [ \"$running\" != \"$latest\" ]; then printf 'reboot\\n'; else printf 'current\\n'; fi";
+    let output = ssh::run_output(
+        profile,
+        &["sh".to_string(), "-c".to_string(), check.to_string()],
+    )?;
+    if !output.status.success() {
+        bail!(
+            "checking guest kernel version failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim() == "reboot")
+}
+
 /// Wait for the cloud-init root provisioning script to finish for the current seed.
 pub fn wait_provisioned(profile: &ResolvedProfile, timeout: Duration) -> Result<()> {
     let expected = shell_quote(&expected_instance_id(profile)?);
@@ -123,34 +140,23 @@ chown "$alcove_user:$alcove_group" "$alcove_home"
 
 # Upgrade Fedora packages and install base packages as root.
 dnf -y upgrade >/dev/null
-dnf -y install git podman nodejs npm curl jq tar gzip unzip {extra_packages} >/dev/null
+dnf -y install git podman nodejs npm curl jq tar gzip unzip dnf-utils dnf5-plugin-automatic {extra_packages} >/dev/null
 
-# Apply Fedora security updates automatically as root; no guest sudo is needed.
-cat > /etc/systemd/system/alcove-security-updates.service <<'UPDATEC'
-[Unit]
-Description=Alcove Fedora security updates
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=oneshot
-Nice=10
-ExecStart=/usr/bin/dnf -y upgrade --security
-UPDATEC
-cat > /etc/systemd/system/alcove-security-updates.timer <<'UPDATET'
-[Unit]
-Description=Daily Alcove Fedora security updates
-
-[Timer]
-OnCalendar=daily
-RandomizedDelaySec=1h
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-UPDATET
+# Use Fedora's native automatic updates with security-only upgrades and
+# needs-based reboot handling.
+mkdir -p /etc/dnf/automatic.conf.d
+cat > /etc/dnf/automatic.conf.d/99-alcove.conf <<'ALCOVEAUTOMATIC'
+[commands]
+apply_updates = yes
+download_updates = yes
+upgrade_type = security
+reboot = when-needed
+ALCOVEAUTOMATIC
+# Remove the old custom timer/script if migrating an existing guest.
+systemctl disable --now alcove-security-updates.timer >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/alcove-security-updates.service /etc/systemd/system/alcove-security-updates.timer /usr/local/sbin/alcove-security-updates
 systemctl daemon-reload
-systemctl enable --now alcove-security-updates.timer >/dev/null
+systemctl enable --now dnf5-automatic.timer >/dev/null
 
 # Rootless Podman mappings and lingering user manager.
 if ! grep -q "^${{alcove_user}}:" /etc/subuid 2>/dev/null; then
@@ -297,10 +303,11 @@ mod tests {
         let script = render_provision_script(&profile).unwrap();
         assert!(script.contains("dnf -y upgrade"));
         assert!(script.contains("dnf -y install git podman nodejs npm"));
-        assert!(script.contains("alcove-security-updates.service"));
-        assert!(script.contains("alcove-security-updates.timer"));
-        assert!(script.contains("ExecStart=/usr/bin/dnf -y upgrade --security"));
-        assert!(script.contains("systemctl enable --now alcove-security-updates.timer"));
+        assert!(script.contains("dnf5-plugin-automatic"));
+        assert!(script.contains("/etc/dnf/automatic.conf.d/99-alcove.conf"));
+        assert!(script.contains("upgrade_type = security"));
+        assert!(script.contains("reboot = when-needed"));
+        assert!(script.contains("systemctl enable --now dnf5-automatic.timer"));
         assert!(script.contains("@devcontainers/cli@0.93.0"));
         assert!(script.contains("PubkeyAuthentication yes"));
         assert!(script.contains("AcceptEnv OPENROUTER_API_KEY"));

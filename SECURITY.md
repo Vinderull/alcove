@@ -17,37 +17,26 @@ secrets removed.
 ## Security model summary
 
 See the [Security model](README.md#security-model) section for the full trust
-boundaries. In short:
+boundaries and implementation details. In short:
 
 - The QEMU guest is the primary isolation boundary for agents, devcontainers,
   and project commands.
-- The configured `workspace` is shared read/write with the guest. Guest workloads
-  are expected to read and modify files there.
-- QEMU, virtiofsd, and the controller run as the invoking user under a systemd
-  user unit with a private PID namespace; no host root, libvirt, TAP, or
-  host-wide daemon is required.
-- Guest networking uses a rootless passt helper with host-loopback mapping
-  disabled (`map-host-loopback=none`); host-loopback services are not exposed
-  through the VM network. QEMU and virtiofsd receive the full Landlock policy;
-  passt receives a separate network-only Landlock policy so guest egress ports
-  are restricted without blocking `/proc/<pid>/uid_map` during its user-namespace
-  setup. passt also retains its own privilege-drop and seccomp hardening.
- - Landlock confinement is best-effort. Unavailable or partial enforcement logs a
-   warning and continues. With ABI V10 support it includes filesystem rules,
-   TCP/UDP port rules, Unix socket path resolution, and signal/abstract-socket
-   scopes.
-- Environment variables listed in `forward_env` are forwarded over SSH to the
-  guest and are readable by workloads there.
-- The guest account is non-root with no password, no `wheel` membership, and no
-  `sudo` binary; root SSH and password authentication are disabled. Guest
-  provisioning runs as root from cloud-init at boot, not through the guest user.
-- A root-owned systemd timer applies Fedora security updates daily
-  (`dnf -y upgrade --security`); `alcove update` triggers a full package and
-  tooling upgrade through cloud-init.
- - Profile configuration and provisioning recipes are trusted host input.
-- Host tools invoked by Alcove (`qemu`, `virtiofsd`, `passt`, `xorriso`, `ssh`,
-  `curl`, `systemd`, coreutils) are trusted host executables assumed to be kept
-  patched by the host package manager.
+- The configured `workspace` is shared read/write with the guest; guest
+  workloads are expected to read and modify files there.
+- QEMU, virtiofsd, and the controller run as the invoking user under a hardened
+  systemd user unit; no host root, libvirt, TAP, or host-wide daemon is required.
+- Guest networking uses rootless passt with host-loopback mapping disabled;
+  host-loopback services are not exposed through the VM network. Host Landlock
+  hardening is best-effort and detailed in the README.
+- Environment variables listed in `forward_env` are forwarded over SSH and are
+  readable by guest workloads.
+- The guest account is non-root, password-locked, not in `wheel`, and has no
+  `sudo` binary; root and password SSH login are disabled. Provisioning runs as
+  root from cloud-init, and Fedora's native `dnf5-automatic.timer` applies
+  security updates with `reboot = when-needed`.
+- Profile configuration, provisioning recipes, and host tools (QEMU, virtiofsd,
+  passt, xorriso, ssh, curl, systemd, coreutils) are trusted; keep host packages
+  patched.
 
 ## In scope
 

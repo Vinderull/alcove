@@ -157,7 +157,7 @@ For a step-by-step walkthrough, see [Getting Started](docs/getting-started.md).
 alcove up                 # start VM, wait for SSH and cloud-init provisioning
 alcove ssh                # interactive shell in the guest
 alcove ssh -- omp         # run a command in the guest
-alcove status             # service, SSH, hostname, uptime
+alcove status             # service, SSH, hostname, uptime, kernel/reboot state
 alcove logs -f            # follow unit journal and guest console
 alcove console            # show serial console tail
 alcove restart
@@ -183,20 +183,26 @@ ssh omp-vm
 
 ## VM layout
 
-- **QEMU:** direct KVM launch with a passt user-mode network backend
-  (`map-host-loopback=none`), loopback SSH forwarding (`127.0.0.1:<ssh_port>`),
-  virtiofs workspace share, QMP Unix socket at
-  `$XDG_RUNTIME_DIR/alcove-<profile>/qmp.sock`.
+- **QEMU:** direct KVM launch with a minimal Q35 device model (`-nodefaults -vga none`),
+  nested virtualization masked from the guest (`-cpu host,-vmx,-svm`), QEMU's
+  own seccomp sandbox (`-sandbox on,obsolete=deny,spawn=deny,resourcecontrol=deny`),
+  a passt user-mode network backend (`map-host-loopback=none`), loopback SSH
+  forwarding (`127.0.0.1:<ssh_port>`), virtiofs workspace share, and QMP Unix
+  socket at `$XDG_RUNTIME_DIR/alcove-<profile>/qmp.sock`. Only virtio-blk,
+  virtio-net, virtio-fs, and virtio-rng devices are added; there is no VGA,
+  USB/xHCI, vhost-net, e1000/rtl8139, or virtio-gpu device.
 - **systemd:** generated user template `~/.config/systemd/user/alcove@.service`
   runs `alcove run --profile %i` with `PrivateTmp`, `NoNewPrivileges`,
-  `RestrictSUIDSGID`, `LockPersonality`, a per-profile runtime directory, and
-  cgroup-wide cleanup.
+  `RestrictSUIDSGID`, `LockPersonality`, a per-profile runtime directory,
+  `SystemCallFilter=~@reboot @module @raw-io @swap @cpu-emulation @obsolete @debug`
+  with `EPERM` errors, and cgroup-wide cleanup.
 - **Guest:** Fedora Cloud Base provisioned as root by cloud-init, with a
   non-sudo guest user, rootless Podman, devcontainer CLI, OMP, `AcceptEnv` for
   configured forwarded environment variables, and an executable
   `/usr/local/bin/with-dev`. `alcove update` restarts the VM and runs Fedora
-  package upgrades as root through cloud-init; a root systemd timer also runs
-  `dnf -y upgrade --security` daily. The guest user has no `sudo`.
+  package upgrades as root through cloud-init; Fedora's native
+  `dnf5-automatic.timer` also applies security updates daily with
+  `reboot = when-needed`. The guest user has no `sudo`.
 - **Workspace:** the host workspace directory is shared over virtiofs at the
   configured guest workspace path; host files outside the configured workspace
   are not mounted into the guest.
@@ -227,10 +233,12 @@ ssh omp-vm
   default for the combined policy: TCP connect is limited to
   `22, 53, 80, 443`, TCP bind only to the profile's SSH port, UDP connect/send
   to `53, 123`, and UDP ephemeral binds are allowed. passt gets its own
-  **network-only** Landlock ruleset before it starts (it still needs filesystem
-  access to `/proc/<pid>/uid_map` while creating its user namespace), so the
-  same port restrictions govern guest egress through passt. QEMU/virtiofsd
-  receive the full filesystem, network, and scope ruleset. Landlock scopes also
+  **network-only** Landlock ruleset before it starts, so the same port
+  restrictions govern guest egress through passt. passt's own sandbox performs
+  `pivot_root`/remount and empty-root setup, which Landlock filesystem rules
+  forbid; it supplies the filesystem isolation plus seccomp and privilege drop.
+  QEMU/virtiofsd receive the full filesystem, network, and scope ruleset.
+  Landlock scopes also
   prevent the confined process tree from signaling host processes outside its
   domain or connecting to abstract UNIX sockets outside it. Set
   `landlock_network = false` to disable network restrictions, or override
@@ -240,8 +248,9 @@ ssh omp-vm
   mapping is disabled (`map-host-loopback=none`), so host-loopback services are
   not reachable through the VM network; there is no guest inbound listener
   other than the forwarded SSH port. passt runs under its own network-only
-  Landlock policy plus privilege drop and seccomp hardening; QEMU/virtiofsd run
-  under the full Landlock policy and connect to passt over a runtime Unix socket.
+  Landlock policy plus its empty-root sandbox, privilege drop, and seccomp
+  hardening; QEMU/virtiofsd run under the full Landlock policy and connect to
+  passt over a runtime Unix socket.
 - **Secrets:** `forward_env` defaults to `OPENROUTER_API_KEY`. Variables are
   forwarded over SSH only when present in the host environment at connection
   time and accepted by the guest's `sshd`; they are not written to profile config
@@ -297,8 +306,8 @@ Both recipes install user-owned binaries under `~/.local/bin`, which is added to
 PATH for login/interactive shells and `alcove ssh` commands. `alcove provision`
 and `alcove update` restart the VM and force cloud-init to reapply the profile's
 pinned tooling and `harness_version` (defaults: OMP `19.9.0`, hax `0.8.0`) and
-upgrade Fedora packages. Updated kernels take effect on the next restart;
-legacy `omp_version` / `hax_version` profile keys are accepted as aliases for
+upgrade Fedora packages and automatically restart once if a newer kernel was
+installed, booting it. Legacy `omp_version` / `hax_version` profile keys are accepted as aliases for
 `harness_version`. The architecture separates the VM/runtime lifecycle from
 harness recipes so additional agent harnesses can be added without changing
 QEMU, seed, QMP, SSH, or systemd management.
