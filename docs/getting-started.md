@@ -76,7 +76,7 @@ workspace = "~/projects"
 ssh_alias = "omp-vm"
 ssh_port = 2222
 cpus = 4
-ram_mb = 6144
+ram_mb = 4096
 disk_gib = 40
 ```
 
@@ -243,7 +243,7 @@ Add another profile with a separate workspace and SSH port:
 workspace = "~/projects/other-project"
 ssh_port = 2323
 cpus = 2
-ram_mb = 4096
+ram_mb = 2048
 disk_gib = 20
 ```
 

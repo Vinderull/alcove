@@ -51,7 +51,7 @@ impl Default for Profile {
             guest_workspace: None,
             ssh_port: 2222,
             cpus: 4,
-            ram_mb: 6144,
+            ram_mb: 4096,
             disk_gib: 40,
             guest_user: None,
             guest_uid: None,
@@ -556,7 +556,7 @@ mod tests {
         );
         assert_eq!(resolved.ssh_port, 2222);
         assert_eq!(resolved.cpus, 4);
-        assert_eq!(resolved.ram_mb, 6144);
+        assert_eq!(resolved.ram_mb, 4096);
         assert_eq!(resolved.disk_gib, 40);
         assert_eq!(resolved.ssh_key.identity, home.join(".ssh/id_ed25519"));
         assert_eq!(
