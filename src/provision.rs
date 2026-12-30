@@ -1,5 +1,4 @@
 use crate::config::ResolvedProfile;
-use crate::paths::escape_fstab_path;
 use crate::recipes::{self, shell_quote};
 use crate::ssh;
 use anyhow::{Context, Result, bail};
@@ -34,14 +33,6 @@ pub fn provision(profile: &ResolvedProfile) -> Result<()> {
 
 pub fn render_provision_script(profile: &ResolvedProfile) -> Result<String> {
     let user = shell_quote(&profile.guest_user);
-    let guest_workspace_raw = profile.guest_workspace.display().to_string();
-    let guest_workspace = shell_quote(&guest_workspace_raw);
-    let virtiofs_tag = shell_quote(&profile.virtiofs_tag);
-    let fstab_entry = shell_quote(&format!(
-        "{} {} virtiofs defaults,nofail,x-systemd.device-timeout=10s 0 0",
-        profile.virtiofs_tag,
-        escape_fstab_path(&guest_workspace_raw)
-    ));
     let accept_env = profile
         .forward_env
         .iter()
@@ -91,13 +82,6 @@ sudo mkdir -p /etc/ssh/sshd_config.d
 printf '%s\n' {accept_env_quoted} | sudo tee /etc/ssh/sshd_config.d/10-alcove.conf >/dev/null
 sudo systemctl reload sshd
 
-# Workspace virtiofs mount (cloud-init normally does this first).
-if ! mountpoint -q {guest_workspace}; then
-  sudo mkdir -p {guest_workspace}
-  grep -Fqx -- {fstab_entry} /etc/fstab || echo {fstab_entry} | sudo tee -a /etc/fstab >/dev/null
-  sudo mount -t virtiofs {virtiofs_tag} {guest_workspace} || true
-fi
-
 # Executable wrapper for rootless devcontainers.
 sudo tee /usr/local/bin/with-dev >/dev/null <<'DEVC'
 #!/usr/bin/env bash
@@ -125,9 +109,6 @@ echo "provision: done"
         harness_install = harness_install,
         extra_packages = extra_packages,
         accept_env_quoted = shell_quote(&accept_env),
-        guest_workspace = guest_workspace,
-        fstab_entry = fstab_entry,
-        virtiofs_tag = virtiofs_tag,
     ))
 }
 
@@ -173,7 +154,6 @@ mod tests {
         assert!(script.contains("omp-linux-x64"));
         assert!(script.contains("$HOME/.local/bin/omp"));
         assert!(script.contains("/etc/profile.d/alcove-path.sh"));
-        assert!(script.contains("/home/alice/demo"));
-        assert!(script.contains("mount -t virtiofs 'projects'"));
+        assert!(!script.contains("mount -t virtiofs"));
     }
 }

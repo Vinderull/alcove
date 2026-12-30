@@ -1,7 +1,7 @@
 use crate::harness::Harness;
 use crate::paths::{
     Paths, canonicalize_path, expand_user_path, validate_guest_path, validate_state_dir,
-    validate_workspace,
+    validate_text_path, validate_workspace,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -202,6 +202,7 @@ impl ResolvedProfile {
             .as_ref()
             .with_context(|| format!("profile '{name}' is missing workspace"))?;
         let home_canonical = canonicalize_path(&paths.home)?;
+        validate_text_path(&home_canonical, "home")?;
         let workspace = canonicalize_path(&expand_user_path(&paths.home, workspace)?)?;
         validate_workspace(&home_canonical, &workspace)?;
 
@@ -269,11 +270,16 @@ impl ResolvedProfile {
         }
         validate_non_empty(&harness_version, "harness_version", name)?;
         validate_non_empty(&profile.devcontainer_version, "devcontainer_version", name)?;
-        validate_non_empty(&profile.base_image_url, "base_image_url", name)?;
-        validate_non_empty(&profile.qemu_binary, "qemu_binary", name)?;
-        validate_non_empty(&profile.qemu_img_binary, "qemu_img_binary", name)?;
-        validate_non_empty(&profile.virtiofsd_binary, "virtiofsd_binary", name)?;
-        validate_non_empty(&profile.xorriso_binary, "xorriso_binary", name)?;
+        validate_https_url(&profile.base_image_url, name)?;
+        for (field, value) in [
+            ("qemu_binary", &profile.qemu_binary),
+            ("qemu_img_binary", &profile.qemu_img_binary),
+            ("virtiofsd_binary", &profile.virtiofsd_binary),
+            ("xorriso_binary", &profile.xorriso_binary),
+        ] {
+            validate_non_empty(value, field, name)?;
+            validate_control_free(value, field, name)?;
+        }
 
         let ssh_key = discover_ssh_key(&paths.home, profile.ssh_key.as_deref())?;
         for env_name in &profile.forward_env {
@@ -301,6 +307,28 @@ impl ResolvedProfile {
         let qemu_pidfile_path = runtime_dir.join("qemu.pid");
         let known_hosts_path = state_dir.join("known_hosts");
         let lock_file_path = state_dir.join(".lock");
+        for (field, path) in [
+            ("workspace", &workspace),
+            ("state_dir", &state_dir),
+            ("guest_workspace", &guest_workspace),
+            ("base_image_path", &base_image_path),
+            ("disk_path", &disk_path),
+            ("seed_iso_path", &seed_iso_path),
+            ("user_data_path", &user_data_path),
+            ("meta_data_path", &meta_data_path),
+            ("logs_dir", &logs_dir),
+            ("console_log_path", &console_log_path),
+            ("virtiofsd_log_path", &virtiofsd_log_path),
+            ("virtiofs_sock_path", &virtiofs_sock_path),
+            ("qmp_sock_path", &qmp_sock_path),
+            ("qemu_pidfile_path", &qemu_pidfile_path),
+            ("known_hosts_path", &known_hosts_path),
+            ("lock_file_path", &lock_file_path),
+            ("ssh_identity", &ssh_key.identity),
+            ("ssh_public_key", &ssh_key.public_key),
+        ] {
+            validate_text_path(path, field)?;
+        }
         for (field, path) in [
             ("disk_path", &disk_path),
             ("seed_iso_path", &seed_iso_path),
@@ -429,6 +457,7 @@ fn validate_positive(profile: &Profile, name: &str) -> Result<()> {
 fn validate_base_image_name(name: &str) -> Result<()> {
     let path = Path::new(name);
     if name.is_empty()
+        || name.chars().any(char::is_control)
         || path.file_name().is_none()
         || path.file_name().and_then(|n| n.to_str()) != Some(name)
         || name == "."
@@ -469,11 +498,32 @@ fn validate_tag(tag: &str, profile: &str) -> Result<()> {
 }
 
 fn validate_qemu_path(path: &Path, field: &str, profile: &str) -> Result<()> {
-    let value = path.to_string_lossy();
+    let value = path
+        .to_str()
+        .with_context(|| format!("profile '{profile}': {field} must be valid UTF-8"))?;
     if value.chars().any(|c| matches!(c, ',' | '\n' | '\r' | '\0')) {
         bail!(
             "profile '{profile}': {field} contains a character unsupported by QEMU option syntax: {}",
             path.display()
+        );
+    }
+    Ok(())
+}
+
+fn validate_control_free(value: &str, field: &str, profile: &str) -> Result<()> {
+    if value.chars().any(char::is_control) {
+        bail!("profile '{profile}': {field} must not contain control characters");
+    }
+    Ok(())
+}
+
+fn validate_https_url(value: &str, profile: &str) -> Result<()> {
+    if !value.starts_with("https://")
+        || value.len() <= "https://".len()
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!(
+            "profile '{profile}': base_image_url must be a non-empty https:// URL without whitespace or control characters"
         );
     }
     Ok(())
@@ -685,6 +735,16 @@ mod tests {
 
         let bad_tag = "[profiles.x]\nworkspace = \"~/projects\"\nvirtiofs_tag = \"a/b\"\n";
         let config = Config::parse(bad_tag).unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        assert!(ResolvedProfile::new(name, profile, &paths).is_err());
+
+        let http = "[profiles.x]\nworkspace = \"~/projects\"\nbase_image_url = \"http://example.com/image.qcow2\"\n";
+        let config = Config::parse(http).unwrap();
+        let (name, profile) = config.select(None).unwrap();
+        assert!(ResolvedProfile::new(name, profile, &paths).is_err());
+
+        let control = "[profiles.x]\nworkspace = \"~/projects\"\nguest_workspace = \"/home/alice/bad\\npath\"\n";
+        let config = Config::parse(control).unwrap();
         let (name, profile) = config.select(None).unwrap();
         assert!(ResolvedProfile::new(name, profile, &paths).is_err());
     }

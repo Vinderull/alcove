@@ -1,6 +1,4 @@
 use crate::config::ResolvedProfile;
-use crate::paths::escape_fstab_path;
-use crate::recipes::shell_quote;
 use crate::state::write_atomic;
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -22,21 +20,24 @@ pub fn render_user_data(profile: &ResolvedProfile) -> Result<String> {
             profile.ssh_key.public_key.display()
         );
     }
+    if public_key.chars().any(char::is_control) {
+        bail!(
+            "SSH public key {} contains control characters",
+            profile.ssh_key.public_key.display()
+        );
+    }
 
-    let guest_workspace_raw = profile.guest_workspace.display().to_string();
-    let guest_workspace = shell_quote(&guest_workspace_raw);
-    let tag = shell_quote(&profile.virtiofs_tag);
-    let fstab_entry = shell_quote(&format!(
-        "{} {} virtiofs defaults,nofail,x-systemd.device-timeout=10s 0 0",
-        profile.virtiofs_tag,
-        escape_fstab_path(&guest_workspace_raw)
-    ));
-    let runcmd = format!(
-        "mkdir -p {guest_workspace}; grep -Fqx -- {fstab_entry} /etc/fstab || echo {fstab_entry} | tee -a /etc/fstab >/dev/null; mountpoint -q {guest_workspace} || mount -t virtiofs {tag} {guest_workspace} || true"
-    );
-    let runcmd_yaml = serde_json::to_string(&runcmd).context("encoding cloud-init runcmd")?;
     let public_key_yaml =
         serde_json::to_string(public_key).context("encoding cloud-init SSH key")?;
+    let tag_yaml =
+        serde_json::to_string(&profile.virtiofs_tag).context("encoding cloud-init virtiofs tag")?;
+    let guest_workspace_yaml = serde_json::to_string(&profile.guest_workspace.to_string_lossy())
+        .context("encoding cloud-init guest workspace")?;
+    let guest_home_yaml = serde_json::to_string(&format!("/home/{}", profile.guest_user))
+        .context("encoding cloud-init guest home")?;
+    let guest_owner_yaml =
+        serde_json::to_string(&format!("{}:{}", profile.guest_user, profile.guest_user))
+            .context("encoding cloud-init guest owner")?;
 
     Ok(format!(
         r#"#cloud-config
@@ -59,15 +60,20 @@ growpart:
   devices: ['/']
 resize_rootfs: true
 package_update: false
+mounts:
+  - [{tag_yaml}, {guest_workspace_yaml}, "virtiofs", "defaults,nofail,x-systemd.device-timeout=10s", "0", "0"]
 runcmd:
-  - [sh, -c, {runcmd_yaml}]
+  - [chown, {guest_owner_yaml}, {guest_home_yaml}]
 "#,
         hostname = profile.name,
         user = profile.guest_user,
         uid = profile.guest_uid,
         gecos = profile.guest_user,
         public_key_yaml = public_key_yaml,
-        runcmd_yaml = runcmd_yaml,
+        tag_yaml = tag_yaml,
+        guest_workspace_yaml = guest_workspace_yaml,
+        guest_owner_yaml = guest_owner_yaml,
+        guest_home_yaml = guest_home_yaml,
     ))
 }
 
@@ -180,8 +186,8 @@ mod tests {
         let user_data = render_user_data(&resolved).unwrap();
         assert!(user_data.contains("users:\n  - name: alice\n    uid: 1000\n"));
         assert!(user_data.contains("ssh-ed25519 AAAATEST test@example"));
-        assert!(user_data.contains("/home/alice/demo"));
-        assert!(user_data.contains("mount -t virtiofs 'projects' '/home/alice/demo'"));
+        assert!(user_data.contains("\"projects\", \"/home/alice/demo\", \"virtiofs\""));
+        assert!(user_data.contains("runcmd:\n  - [chown, \"alice:alice\", \"/home/alice\"]"));
     }
 
     #[test]
@@ -209,8 +215,8 @@ mod tests {
         let (name, profile) = config.select(None).unwrap();
         let resolved = ResolvedProfile::new(name, profile, &paths).unwrap();
         let user_data = render_user_data(&resolved).unwrap();
-        assert!(user_data.contains("mkdir -p '/home/alice/my project'"));
-        assert!(user_data.contains("/home/alice/my\\\\040project"));
+        assert!(user_data.contains("\"projects\", \"/home/alice/my project\", \"virtiofs\""));
+        assert!(user_data.contains("runcmd:\n  - [chown, \"alice:alice\", \"/home/alice\"]"));
         assert!(user_data.contains("\"ssh-ed25519 AAAATEST test@example # comment\""));
     }
 }

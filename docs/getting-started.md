@@ -117,7 +117,8 @@ On the first run Alcove:
 2. Downloads the Fedora Cloud base image into
    `~/.local/share/alcove/images/` and verifies its SHA-256.
 3. Creates the qcow2 overlay and cloud-init NoCloud seed in
-   `~/.local/share/alcove/profiles/<profile>/`.
+   `~/.local/share/alcove/profiles/<profile>/`; cloud-init creates the guest
+   user and declarative virtiofs workspace mount.
 4. Starts `alcove@<profile>.service`, waits for SSH, and waits for cloud-init.
 5. Auto-provisions the guest if the configured harness, `devcontainer`, or
    `podman` is missing.
@@ -129,7 +130,6 @@ Provisioning installs:
 - the configured harness (OMP or hax) from a pinned GitHub release with
   checksum verification
 - sshd `AcceptEnv` entries for configured forwarded environment variables
-- the virtiofs workspace mount fallback
 - `/usr/local/bin/with-dev`
 
 When finished, `alcove up` prints SSH and VS Code connection details.
