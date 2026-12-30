@@ -8,8 +8,8 @@ walkthrough, see [docs/getting-started.md](docs/getting-started.md).
 `alcove` runs one lightweight Fedora Cloud VM per profile using direct QEMU/KVM,
 rootless `virtiofsd` workspace sharing, cloud-init, QMP, and a systemd user
 service. It does not require root, libvirt, TAP devices, or a host-wide daemon.
-The guest runs rootless Podman and the devcontainer CLI; the built-in harness
-recipe installs OMP.
+The guest runs rootless Podman and the devcontainer CLI; built-in harness
+recipes install OMP or hax.
 
 ## Why alcove?
 
@@ -133,7 +133,7 @@ Profile defaults use:
 - Fedora Cloud Base 45 (`Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2`)
 - guest user derived from the host username (`USER`/`LOGNAME`), with the host UID;
   override with `guest_user` / `guest_uid`
-- OMP `19.9.0`
+- OMP `19.9.0` or hax `0.8.0` (selected by `harness = "omp"` / `"hax"`)
 - devcontainer CLI `0.93.0`
 - workspace shared read/write in the guest at
   `/home/<guest_user>/<workspace basename>` (override with `guest_workspace`)
@@ -208,9 +208,15 @@ ssh omp-vm
   `LockPersonality`. No host root, libvirt, TAP devices, or host-wide daemon is
   required.
 - **Landlock:** applied on a best-effort basis to the QEMU/virtiofsd process
-  tree. If Landlock is unavailable or fails setup, `alcove` warns and continues
-  without it. When active, virtiofsd uses `--sandbox=none`; otherwise it falls
-  back to its namespace sandbox.
+  tree at ABI V10. If Landlock is unavailable or fails setup, `alcove` warns and
+  continues without it. When active, virtiofsd uses `--sandbox=none`; otherwise
+  it falls back to its namespace sandbox. Network port rules are enabled by
+  default: TCP connect is limited to `22, 53, 80, 443`, TCP bind only to the
+  profile's SSH port, UDP connect/send to `53, 123`, and UDP ephemeral binds are
+  allowed for QEMU DNS. Landlock scopes also prevent the confined process tree
+  from signaling host processes outside its domain or connecting to abstract
+  UNIX sockets outside it. Set `landlock_network = false` to disable network
+  restrictions, or override `allowed_tcp_ports` / `allowed_udp_ports`.
 - **Network:** QEMU user-mode networking provides loopback SSH forwarding
   (`127.0.0.1:<ssh_port>`) and guest outbound network access. There is no guest
   inbound listener other than the forwarded SSH port.
@@ -220,11 +226,12 @@ ssh omp-vm
   or VM state. Anything running in the guest can read forwarded variables, so
   only forward credentials intended for the guest workload.
 - **Trusted inputs:** profile config, provisioning recipes, and the configured
-  base-image URL/SHA-256 are trusted host input. OMP is downloaded from its
-  pinned GitHub release and verified against the upstream `SHA256SUMS.txt`.
-- **Landlock kernel support:** fully enforced filesystem rules require a kernel
-  supporting Landlock ABI V6; older kernels receive a warning and partial or no
-  enforcement.
+  base-image URL/SHA-256 are trusted host input. Harness binaries are downloaded
+  from their pinned GitHub releases and verified against upstream checksum files
+  (`SHA256SUMS.txt` for OMP, `SHA256SUMS` for hax).
+- **Landlock kernel support:** fully enforced filesystem and network rules
+  require a kernel supporting Landlock ABI V10; older kernels receive a warning
+  and partial or no enforcement.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
@@ -234,28 +241,51 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting.
   session. macOS, Windows, non-x86_64 hosts, and non-systemd hosts are not
   supported.
 - **Guest/harness support:** the built-in guest image and provisioning are
-  Fedora Cloud Base 45 + OMP. Other Linux distributions and additional harness
-  recipes are not implemented yet.
+  Fedora Cloud Base 45 + OMP/hax recipes. Other Linux distributions and additional
+  harness recipes are not implemented yet.
 - **Lifecycle:** no VM snapshots, checkpoint/restore, or disk cloning yet;
   lifecycle is `up`, `down`, `restart`, and `destroy`.
 - **CI coverage:** CI runs formatting, linting, unit tests, and the static musl
   build. VM boot, provisioning, and devcontainer smoke tests require host KVM and
   a systemd user session and are run on the host via
   [`scripts/smoke-test.sh`](scripts/smoke-test.sh).
-- **Landlock:** privilege hardening in the host process tree is best-effort; a
-  missing or partial Landlock kernel feature logs a warning and continues.
+- **Landlock:** privilege and network-port hardening in the host process tree is
+  best-effort; a missing or partial Landlock kernel feature logs a warning and
+  continues. UDP port restrictions require ABI V10 support.
 
 ## Harness recipes
 
-The current built-in recipe is OMP (`harness = "omp"`). It installs the pinned
-OMP release from GitHub with SHA-256 verification into the guest user's
-`~/.local/bin/omp` (user-owned so `omp update` can self-update) and expects state
-in `~/.omp`. A legacy `/usr/local/bin/omp` is removed during provisioning. The
-guest PATH includes `~/.local/bin` for login/interactive shells and `alcove ssh`
-commands. Running `alcove provision`/`update` reinstalls the profile's pinned
-`omp_version`, overwriting any self-updated binary. The architecture separates
-the VM/runtime lifecycle from harness recipes so additional agent harnesses can
-be added without changing QEMU, seed, QMP, SSH, or systemd management.
+The built-in recipes are:
+
+- **OMP** (`harness = "omp"`, default): installs the pinned release into the
+  guest user's `~/.local/bin/omp` (user-owned, so `omp update` can self-update)
+  and expects state in `~/.omp`. A legacy `/usr/local/bin/omp` is removed.
+- **hax** (`harness = "hax"`): installs the static Linux x86_64 release archive
+  into `~/.local/bin/hax`, verifies it against the release `SHA256SUMS`, and
+  installs `fzf` for optional `@file` completion. hax keeps its config in
+  `~/.config/hax/config.json` and state/auth/sessions in `~/.local/state/hax/`.
+
+Both recipes install user-owned binaries under `~/.local/bin`, which is added to
+PATH for login/interactive shells and `alcove ssh` commands. `alcove provision`
+and `alcove update` reinstall the profile's pinned `harness_version` (defaults:
+OMP `19.9.0`, hax `0.8.0`); legacy `omp_version` / `hax_version` profile keys are
+accepted as aliases for `harness_version`. The architecture separates the
+VM/runtime lifecycle from harness recipes so additional agent harnesses can be
+added without changing QEMU, seed, QMP, SSH, or systemd management.
+
+Example hax profile:
+
+```toml
+[profiles.web-hax]
+workspace = "~/projects/web"
+harness = "hax"
+harness_version = "0.8.0"
+ssh_port = 2224
+cpus = 2
+ram_mb = 2048
+disk_gib = 20
+forward_env = ["OPENROUTER_API_KEY"]
+```
 
 ## Development
 
@@ -284,11 +314,14 @@ scripts/smoke-test.sh omp-dev
 # Also exercise a devcontainer (path is inside the guest):
 ALCOVE_SMOKE_DEVCONTAINER_DIR=/home/<user>/projects/my-project \
   scripts/smoke-test.sh omp-dev
+# Harness selection defaults to probing omp then hax; override for hax profiles:
+ALCOVE_SMOKE_HARNESS=hax scripts/smoke-test.sh web
 # Or via Just:
 just smoke omp-dev
 ```
 
-The script verifies host prerequisites, runs `alcove up`, checks OMP,
+The script verifies host prerequisites, runs `alcove up`, checks the configured
+harness (autodetects `omp` then `hax`, or set `ALCOVE_SMOKE_HARNESS`),
 devcontainer CLI, Podman, `with-dev`, and the Podman socket in the guest, and
 optionally runs `with-dev` in the specified project directory. It does not
 destroy the profile; stop it afterward with `alcove -p omp-dev down`.
@@ -307,11 +340,15 @@ and devcontainer features. The following guest pins are manual and are defined i
      path. Either recreate the profile or update the backing file with
      `qemu-img rebase -u -f qcow2 -b <new-base> -F qcow2 <disk.qcow2>`.
   4. Run `just ci` and the host smoke test.
-- **OMP version:** `DEFAULT_OMP_VERSION` (profile `omp_version`)
-  1. Check the new GitHub release and its `SHA256SUMS.txt`.
-  2. Update `DEFAULT_OMP_VERSION`.
-  3. Run `alcove provision`/`update` in a test VM, verify `~/.local/bin/omp`
-     and `omp update --check`, and run the smoke test.
+- **Harness versions:** `DEFAULT_OMP_VERSION` and `DEFAULT_HAX_VERSION` (profile
+  `harness_version`, with legacy `omp_version` / `hax_version` aliases)
+  1. For OMP, check the new GitHub release and `SHA256SUMS.txt`; for hax, check
+     the new GitHub release and `SHA256SUMS` plus the `hax-<version>-linux-x86_64.tar.gz`
+     asset.
+  2. Update the corresponding `DEFAULT_*_VERSION` constant.
+  3. Run `alcove provision`/`update` in a test VM, verify the binary in
+     `~/.local/bin/`, and run the smoke test (use `ALCOVE_SMOKE_HARNESS=hax` for
+     hax profiles).
 - **devcontainer CLI:** `DEFAULT_DEVCONTAINER_VERSION` (profile
   `devcontainer_version`)
   1. Check the new npm release of `@devcontainers/cli`.

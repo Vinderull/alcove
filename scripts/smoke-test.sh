@@ -37,22 +37,35 @@ echo "smoke-test: starting profile '$profile'"
 "$alcove_bin" -p "$profile" up
 "$alcove_bin" -p "$profile" status
 
-echo "smoke-test: checking guest tooling"
-"$alcove_bin" -p "$profile" ssh -- sh -c '
+remote_script='
 set -e
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 hostname
-test -x "$HOME/.local/bin/omp"
-test "$(command -v omp)" = "$HOME/.local/bin/omp"
-echo "omp: $(command -v omp)"
-omp --version
 devcontainer --version
 podman --version
 test -x /usr/local/bin/with-dev
 echo "with-dev: present"
 systemctl --user is-active --quiet podman.socket
 echo "podman.socket: active"
+candidates="${ALCOVE_SMOKE_HARNESS:-omp hax}"
+harness_ok=""
+for candidate in $candidates; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    test -x "$HOME/.local/bin/$candidate"
+    echo "$candidate: $(command -v "$candidate")"
+    "$candidate" --version
+    harness_ok=1
+    break
+  fi
+done
+test "$harness_ok" = 1
 '
+echo "smoke-test: checking guest tooling"
+if [[ -n "${ALCOVE_SMOKE_HARNESS:-}" ]]; then
+    "$alcove_bin" -p "$profile" ssh -- env "ALCOVE_SMOKE_HARNESS=$ALCOVE_SMOKE_HARNESS" sh -c "$remote_script"
+else
+    "$alcove_bin" -p "$profile" ssh -- sh -c "$remote_script"
+fi
 
 if [[ -n "${ALCOVE_SMOKE_DEVCONTAINER_DIR:-}" ]]; then
     remote_dir="$ALCOVE_SMOKE_DEVCONTAINER_DIR"

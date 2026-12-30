@@ -5,14 +5,16 @@ use anyhow::{Context, Result, bail};
 
 /// Check whether the guest has the expected tooling installed.
 pub fn is_provisioned(profile: &ResolvedProfile) -> Result<bool> {
-    let check = "set -e; export PATH=\"$HOME/.local/bin:$PATH\"; export XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\"; test -x \"$HOME/.local/bin/omp\"; command -v omp >/dev/null 2>&1; command -v devcontainer >/dev/null 2>&1; command -v podman >/dev/null 2>&1; test -x /usr/local/bin/with-dev; systemctl --user is-active --quiet podman.socket";
-    let output = ssh::run_script(profile, check)?;
+    let harness_check = recipes::check_script(profile.harness);
+    let check = format!(
+        "set -e; export PATH=\"$HOME/.local/bin:$PATH\"; export XDG_RUNTIME_DIR=\"${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}\"; {harness_check}; command -v devcontainer >/dev/null 2>&1; command -v podman >/dev/null 2>&1; test -x /usr/local/bin/with-dev; systemctl --user is-active --quiet podman.socket"
+    );
+    let output = ssh::run_script(profile, &check)?;
     Ok(output.status.success())
 }
 
 /// Install/update packages, rootless Podman, devcontainer CLI, harness, and wrappers.
 pub fn provision(profile: &ResolvedProfile) -> Result<()> {
-    recipes::validate_harness(profile)?;
     let script = render_provision_script(profile)?;
     let output =
         ssh::run_script(profile, &script).context("running provisioning script over SSH")?;
@@ -39,14 +41,15 @@ pub fn render_provision_script(profile: &ResolvedProfile) -> Result<String> {
         .map(|name| format!("AcceptEnv {name}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let harness_install = recipes::install_script(profile)?;
+    let harness_install = recipes::install_script(profile);
+    let extra_packages = recipes::extra_packages(profile.harness);
     let uid_expression = format!("$(id -u {})", profile.guest_user);
 
     Ok(format!(
         r#"set -euo pipefail
 export XDG_RUNTIME_DIR=/run/user/{uid_expression}
 sudo true
-sudo dnf -y install git podman nodejs npm curl jq tar gzip unzip >/dev/null
+sudo dnf -y install git podman nodejs npm curl jq tar gzip unzip {extra_packages} >/dev/null
 if ! id -nG {user} | grep -qw wheel; then
   sudo usermod -aG wheel {user}
 fi
@@ -113,6 +116,7 @@ echo "provision: done"
         user_plain = profile.guest_user,
         devcontainer_version_plain = profile.devcontainer_version,
         harness_install = harness_install,
+        extra_packages = extra_packages,
         accept_env_quoted = shell_quote(&accept_env),
         guest_workspace = guest_workspace,
         guest_workspace_plain = profile.guest_workspace.display(),
