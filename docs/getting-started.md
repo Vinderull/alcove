@@ -77,7 +77,7 @@ ssh_alias = "omp-vm"
 ssh_port = 2222
 cpus = 4
 ram_mb = 6144
-disk_gib = 100
+disk_gib = 40
 ```
 
 Key fields:
@@ -142,11 +142,17 @@ Open an interactive shell in the guest:
 alcove ssh
 ```
 
-Run a single command:
+ Run a single command:
 
 ```sh
 alcove ssh -- omp --version
 ```
+
+OMP is installed in the guest at `~/.local/bin/omp`, owned by the guest user,
+so its built-in `omp update` can replace the binary. `alcove provision`/`update`
+reinstalls the profile's pinned `omp_version` and overwrites a self-updated
+binary; use `alcove update` when you want the pinned version, or `omp update`
+inside the guest when you want OMP's latest release.
 
 To forward an OpenRouter key from the host, set it before running SSH:
 
@@ -238,7 +244,7 @@ workspace = "~/projects/other-project"
 ssh_port = 2323
 cpus = 2
 ram_mb = 4096
-disk_gib = 50
+disk_gib = 20
 ```
 
 Start it independently:

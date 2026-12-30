@@ -125,7 +125,7 @@ ssh_alias = "omp-vm" # optional; defaults to "alcove-<profile>"
 ssh_port = 2222
 cpus = 4
 ram_mb = 6144
-disk_gib = 100
+disk_gib = 40
 ```
 
 Profile defaults use:
@@ -248,10 +248,14 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 ## Harness recipes
 
 The current built-in recipe is OMP (`harness = "omp"`). It installs the pinned
-OMP release from GitHub with SHA-256 verification into `/usr/local/bin/omp` and
-expects state in `~/.omp`. The architecture separates the VM/runtime lifecycle
-from harness recipes so additional agent harnesses can be added without
-changing QEMU, seed, QMP, SSH, or systemd management.
+OMP release from GitHub with SHA-256 verification into the guest user's
+`~/.local/bin/omp` (user-owned so `omp update` can self-update) and expects state
+in `~/.omp`. A legacy `/usr/local/bin/omp` is removed during provisioning. The
+guest PATH includes `~/.local/bin` for login/interactive shells and `alcove ssh`
+commands. Running `alcove provision`/`update` reinstalls the profile's pinned
+`omp_version`, overwriting any self-updated binary. The architecture separates
+the VM/runtime lifecycle from harness recipes so additional agent harnesses can
+be added without changing QEMU, seed, QMP, SSH, or systemd management.
 
 ## Development
 
@@ -306,7 +310,8 @@ and devcontainer features. The following guest pins are manual and are defined i
 - **OMP version:** `DEFAULT_OMP_VERSION` (profile `omp_version`)
   1. Check the new GitHub release and its `SHA256SUMS.txt`.
   2. Update `DEFAULT_OMP_VERSION`.
-  3. Run `alcove provision`/`update` in a test VM and run the smoke test.
+  3. Run `alcove provision`/`update` in a test VM, verify `~/.local/bin/omp`
+     and `omp update --check`, and run the smoke test.
 - **devcontainer CLI:** `DEFAULT_DEVCONTAINER_VERSION` (profile
   `devcontainer_version`)
   1. Check the new npm release of `@devcontainers/cli`.

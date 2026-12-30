@@ -42,6 +42,9 @@ echo "smoke-test: checking guest tooling"
 set -e
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 hostname
+test -x "$HOME/.local/bin/omp"
+test "$(command -v omp)" = "$HOME/.local/bin/omp"
+echo "omp: $(command -v omp)"
 omp --version
 devcontainer --version
 podman --version
