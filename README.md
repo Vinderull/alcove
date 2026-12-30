@@ -2,6 +2,9 @@
 
 User-space, profile-based QEMU VMs for coding agents and devcontainers.
 
+For a full host setup, first-boot, OMP, devcontainer, and troubleshooting
+walkthrough, see [docs/getting-started.md](docs/getting-started.md).
+
 `alcove` runs one lightweight Fedora Cloud VM per profile using direct QEMU/KVM,
 rootless `virtiofsd` workspace sharing, cloud-init, QMP, and a systemd user
 service. It does not require root, libvirt, TAP devices, or a host-wide daemon.
@@ -78,6 +81,8 @@ State is stored under `~/.local/share/alcove/`:
 Per-profile runtime files live under `$XDG_RUNTIME_DIR/alcove-<profile>/`.
 
 ## Usage
+
+For a step-by-step walkthrough, see [Getting Started](docs/getting-started.md).
 
 ```sh
 alcove up                 # start VM, wait for SSH, provision if needed

@@ -1,0 +1,287 @@
+# Getting Started with Alcove
+
+This guide walks through setting up a host, creating a profile, booting the VM,
+connecting to it, and using OMP and devcontainers.
+
+## 1. Check host prerequisites
+
+Alcove runs QEMU directly as your user and requires KVM:
+
+```sh
+command -v qemu-system-x86_64
+command -v qemu-img
+command -v xorriso
+command -v curl
+command -v ssh
+test -x /usr/libexec/virtiofsd
+test -r /dev/kvm && test -w /dev/kvm
+systemctl --user status >/dev/null && echo "systemd user session ok"
+```
+
+On Fedora-family hosts the packages are typically `qemu-system-x86`,
+`virtiofsd`, `xorriso`, and `curl`. The exact package names vary by
+distribution.
+
+Landlock is optional. Alcove applies it when available and logs a warning
+instead of refusing to start if Landlock is unavailable or only partially
+supported.
+
+## 2. Install the binary
+
+### Static musl build
+
+```sh
+cargo build --release --target x86_64-unknown-linux-musl
+install -Dm755 target/x86_64-unknown-linux-musl/release/alcove ~/.local/bin/alcove
+```
+
+Verify it is static:
+
+```sh
+file ~/.local/bin/alcove
+ldd ~/.local/bin/alcove
+```
+
+### Debug build
+
+For local development:
+
+```sh
+cargo build
+target/debug/alcove --help
+```
+
+## 3. Prepare an SSH key
+
+Alcove uses a host SSH key to provision and connect to each VM. It checks for
+`~/.ssh/id_ed25519`, `~/.ssh/id_ecdsa`, and `~/.ssh/id_rsa` in that order.
+
+If none exists:
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N ""
+```
+
+A profile can override the key with `ssh_key = "~/.ssh/my-key"`.
+
+## 4. Create a profile
+
+Create `~/.config/alcove/config.toml`:
+
+```toml
+default_profile = "omp-dev"
+
+[profiles.omp-dev]
+workspace = "~/projects"
+ssh_alias = "omp-vm"
+ssh_port = 2222
+cpus = 4
+ram_mb = 6144
+disk_gib = 100
+```
+
+Key fields:
+
+| Field | Meaning |
+| --- | --- |
+| `workspace` | Host directory shared read/write with the guest. Must exist. |
+| `ssh_alias` | Optional `~/.ssh/config` host alias. Defaults to `alcove-<profile>`. |
+| `ssh_port` | Loopback port forwarded to guest SSH. Defaults to `2222`. |
+| `cpus`, `ram_mb`, `disk_gib` | QEMU resources and overlay disk size. |
+| `guest_workspace` | Optional guest mount path. Defaults to `/home/<guest_user>/<workspace basename>`. |
+| `ssh_key` | Optional SSH private key path. |
+| `forward_env` | Environment variables forwarded over SSH. Defaults to `["OPENROUTER_API_KEY"]`. |
+| `state_dir` | Optional state directory override. |
+
+The workspace should usually be a specific project or a directory containing
+projects. Use one profile per VM so each VM has its own disk, SSH port, and
+runtime files.
+
+## 5. First boot
+
+```sh
+alcove up
+```
+
+On the first run Alcove:
+
+1. Creates the generated systemd user template
+   `~/.config/systemd/user/alcove@.service`.
+2. Downloads the Fedora Cloud base image into
+   `~/.local/share/alcove/images/` and verifies its SHA-256.
+3. Creates the qcow2 overlay and cloud-init NoCloud seed in
+   `~/.local/share/alcove/profiles/<profile>/`.
+4. Starts `alcove@<profile>.service`, waits for SSH, and waits for cloud-init.
+5. Auto-provisions the guest if `/usr/local/bin/omp`, `devcontainer`, or
+   `podman` is missing.
+
+Provisioning installs:
+
+- rootless Podman and subuid/subgid mappings
+- the devcontainer CLI
+- OMP from a pinned GitHub release with SHA-256 verification
+- sshd `AcceptEnv` entries for configured forwarded environment variables
+- the virtiofs workspace mount fallback
+- `/usr/local/bin/with-dev`
+
+When finished, `alcove up` prints SSH and VS Code connection details.
+
+Additional profiles can be selected with `-p/--profile`:
+
+```sh
+alcove -p other-profile up
+```
+
+## 6. Connect and use OMP
+
+Open an interactive shell in the guest:
+
+```sh
+alcove ssh
+```
+
+Run a single command:
+
+```sh
+alcove ssh -- omp --version
+```
+
+To forward an OpenRouter key from the host, set it before running SSH:
+
+```sh
+OPENROUTER_API_KEY=... alcove ssh
+# or, if you wrap provider credentials with a host shell helper:
+with-openrouter alcove ssh
+```
+
+The variable is forwarded over SSH and accepted by the guest's `sshd` when it
+is listed in `forward_env` (which defaults to `OPENROUTER_API_KEY`).
+
+For VS Code Remote-SSH, append the generated host block once:
+
+```sh
+alcove ssh-config >> ~/.ssh/config
+ssh omp-vm
+```
+
+Then use **Remote-SSH: Connect to Host** and choose the alias printed by
+`alcove ssh-config` or `alcove up`.
+
+## 7. Use devcontainers inside the VM
+
+Inside the guest, the host `workspace` is mounted over virtiofs at the
+corresponding guest path. For `workspace = "~/projects"`, host
+`~/projects/<repo>` is `/home/ryan/projects/<repo>` in the guest.
+
+From an `alcove ssh` shell:
+
+```sh
+cd /home/ryan/projects/my-project
+with-dev bash
+```
+
+`with-dev` runs the devcontainer CLI against rootless Podman, starts or reuses
+the project's container, and executes the requested command. If no command is
+given, it opens bash inside the container:
+
+```sh
+with-dev
+with-dev cargo test
+```
+
+The first run for a project builds/pulls its devcontainer image. Subsequent
+runs reuse it.
+
+Because the project is shared over virtiofs, host edits and guest container
+writes to the workspace are visible on both sides. Files outside `workspace`
+are not mounted into the guest.
+
+## 8. Day-to-day lifecycle
+
+```sh
+alcove status          # unit state, SSH readiness, guest hostname/uptime
+alcove ssh             # interactive guest shell
+alcove up              # start/restart after a stop; waits for SSH
+alcove down            # graceful poweroff, then stop the systemd unit
+alcove restart         # down + up
+alcove logs            # recent unit journal and guest console
+alcove logs -f         # follow the guest console
+alcove console         # show serial console tail
+alcove provision       # install/update Podman, devcontainer CLI, OMP
+alcove update          # alias for provision
+alcove enable          # start the profile at user login
+alcove disable         # disable login auto-start
+alcove destroy --yes   # stop and delete the profile's VM state
+```
+
+VM state is persistent across `down` and `up`:
+
+- `~/.local/share/alcove/images/` - shared base images
+- `~/.local/share/alcove/profiles/<profile>/` - disk overlay, seed, logs,
+  known_hosts
+- `$XDG_RUNTIME_DIR/alcove-<profile>/` - sockets and PID file while running
+
+`destroy` removes the profile state directory, including the guest disk and
+installed guest state. Host workspace files are untouched.
+
+## 9. Multiple profiles
+
+Add another profile with a separate workspace and SSH port:
+
+```toml
+[profiles.other-project]
+workspace = "~/projects/other-project"
+ssh_port = 2323
+cpus = 2
+ram_mb = 4096
+disk_gib = 50
+```
+
+Start it independently:
+
+```sh
+alcove -p other-project up
+alcove -p other-project ssh
+alcove -p other-project down
+```
+
+Each profile gets its own disk, state directory, systemd unit instance
+(`alcove@<profile>.service`), runtime directory, QEMU process, and host key
+entry.
+
+## 10. Troubleshooting
+
+Inspect the instance:
+
+```sh
+alcove status
+alcove logs
+alcove console
+systemctl --user status alcove@<profile>.service
+journalctl --user -u alcove@<profile>.service -n 50 --no-pager
+```
+
+Logs are also under:
+
+```text
+~/.local/share/alcove/profiles/<profile>/logs/console.log
+~/.local/share/alcove/profiles/<profile>/logs/virtiofsd.log
+```
+
+Common issues:
+
+- **`/dev/kvm` not found or not read/write** - enable KVM in the kernel/BIOS
+  and ensure your user can access `/dev/kvm`.
+- **SSH does not become ready** - check `alcove console` and the unit journal;
+  verify the configured `ssh_port` is not already in use.
+- **`Host key verification failed`** - the guest was recreated with a new host
+  key. Remove the old entry from the profile's `known_hosts` (or delete the
+  file) and reconnect; the next connection accepts the new key.
+- **Workspace is not mounted** - confirm `workspace` exists on the host and
+  inspect the guest console. The guest mount path defaults to
+  `/home/<guest_user>/<workspace basename>`.
+- **Provisioning fails** - verify the guest has network access and that
+  `curl`/GitHub/Fedora repositories are reachable; rerun
+  `alcove provision`.
+- **Landlock warning** - the VM continues without Landlock or with partial
+  enforcement; this is intentional best-effort hardening.
