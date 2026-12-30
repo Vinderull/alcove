@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Ensure the shared base image exists and matches its pinned SHA-256.
@@ -74,8 +74,21 @@ pub fn ensure_base_image(profile: &ResolvedProfile) -> Result<()> {
     result
 }
 
-/// Create a per-profile qcow2 overlay backed by the shared base image.
+/// Create a per-profile qcow2 overlay backed by the shared base image, or by
+/// the profile's local template when one has been built.
 pub fn ensure_overlay(profile: &ResolvedProfile) -> Result<()> {
+    let backing = if profile.template_path.is_file()
+        && profile.disk_gib >= crate::config::TEMPLATE_DISK_GIB
+    {
+        &profile.template_path
+    } else {
+        &profile.base_image_path
+    };
+    ensure_overlay_backed(profile, backing)
+}
+
+/// Create a per-profile qcow2 overlay backed by `backing`.
+pub fn ensure_overlay_backed(profile: &ResolvedProfile, backing: &Path) -> Result<()> {
     if profile.disk_path.is_file() {
         return Ok(());
     }
@@ -85,7 +98,7 @@ pub fn ensure_overlay(profile: &ResolvedProfile) -> Result<()> {
         .with_context(|| format!("disk path has no parent: {}", profile.disk_path.display()))?;
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
 
-    let backing = profile.base_image_path.display().to_string();
+    let backing = backing.display().to_string();
     let disk = profile.disk_path.display().to_string();
     let size = format!("{}G", profile.disk_gib);
     let output = Command::new(&profile.qemu_img_binary)
@@ -139,6 +152,28 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         let _ = write!(&mut encoded, "{byte:02x}");
     }
     Ok(encoded)
+}
+
+/// Return the backing file recorded for a qcow2 image, if any.
+pub fn backing_file(path: &Path, qemu_img: &str) -> Result<Option<PathBuf>> {
+    let output = Command::new(qemu_img)
+        .args(["info", "--output=json"])
+        .arg(path)
+        .output()
+        .with_context(|| format!("running {qemu_img} info"))?;
+    if !output.status.success() {
+        bail!(
+            "cannot inspect image {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("parsing {qemu_img} info output"))?;
+    Ok(info
+        .get("backing-filename")
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from))
 }
 
 /// Write a small file to the state directory with restrictive permissions.

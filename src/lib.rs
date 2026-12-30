@@ -13,4 +13,5 @@ pub mod recipes;
 pub mod ssh;
 pub mod state;
 pub mod systemd;
+pub mod template;
 pub mod vm;

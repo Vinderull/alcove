@@ -263,6 +263,8 @@ alcove logs -f         # follow the guest console
 alcove console         # show serial console tail
 alcove provision       # restart VM, rerun cloud-init, upgrade Fedora packages
 alcove update          # alias for provision
+alcove template-build  # optional: build a local base-tooling template
+alcove template-remove # remove all local templates when unused
 alcove collect         # seed mode: review + apply guest changes (--patch: full diff)
 alcove sync            # seed mode: stream committed host updates into the guest
 alcove reseed          # seed mode: rebuild the guest snapshot (destructive)
@@ -274,6 +276,9 @@ alcove destroy --yes   # stop and delete the profile's VM state
 VM state is persistent across `down` and `up`:
 
 - `~/.local/share/alcove/images/` - shared base images
+- `~/.local/share/alcove/images/templates/` after `alcove template-build`
+   (optional; shared by profiles with matching base image and devcontainer
+   version and a disk of at least 40 GiB)
 - `~/.local/share/alcove/profiles/<profile>/` - disk overlay, seed, logs,
   known_hosts, and the sync baseline (`sync-base`)
 - `$XDG_RUNTIME_DIR/alcove-<profile>/` - sockets and PID file while running

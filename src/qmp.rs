@@ -5,6 +5,27 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+/// QMP commands emitted by Alcove. Keeping these typed prevents protocol
+/// command names from drifting as free-form strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QmpCommand {
+    Capabilities,
+    QueryStatus,
+    SystemPowerdown,
+    Quit,
+}
+
+impl QmpCommand {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Capabilities => "qmp_capabilities",
+            Self::QueryStatus => "query-status",
+            Self::SystemPowerdown => "system_powerdown",
+            Self::Quit => "quit",
+        }
+    }
+}
+
 /// Minimal synchronous QMP client for a single QEMU instance.
 pub struct QmpClient {
     writer: UnixStream,
@@ -30,14 +51,15 @@ impl QmpClient {
         if greeting.get("QMP").is_none() {
             bail!("unexpected QMP greeting: {greeting}");
         }
-        client.execute("qmp_capabilities", None)?;
+        client.execute(QmpCommand::Capabilities, None)?;
         Ok(client)
     }
 
-    pub fn execute(&mut self, command: &str, arguments: Option<Value>) -> Result<Value> {
+    fn execute(&mut self, command: QmpCommand, arguments: Option<Value>) -> Result<Value> {
+        let command_name = command.as_str();
         let request = match arguments {
-            Some(args) => json!({"execute": command, "arguments": args}),
-            None => json!({"execute": command}),
+            Some(args) => json!({"execute": command_name, "arguments": args}),
+            None => json!({"execute": command_name}),
         };
         serde_json::to_writer(&mut self.writer, &request).context("encoding QMP request")?;
         self.writer
@@ -48,7 +70,7 @@ impl QmpClient {
         loop {
             let message = self.read_message()?;
             if let Some(error) = message.get("error") {
-                bail!("QMP command '{command}' failed: {error}");
+                bail!("QMP command '{command_name}' failed: {error}");
             }
             if let Some(result) = message.get("return") {
                 return Ok(result.clone());
@@ -58,16 +80,16 @@ impl QmpClient {
     }
 
     pub fn query_status(&mut self) -> Result<Value> {
-        self.execute("query-status", None)
+        self.execute(QmpCommand::QueryStatus, None)
     }
 
     pub fn system_powerdown(&mut self) -> Result<()> {
-        self.execute("system_powerdown", None)?;
+        self.execute(QmpCommand::SystemPowerdown, None)?;
         Ok(())
     }
 
     pub fn quit(&mut self) -> Result<()> {
-        self.execute("quit", None)?;
+        self.execute(QmpCommand::Quit, None)?;
         Ok(())
     }
 
@@ -175,7 +197,10 @@ mod tests {
             }
         });
         let mut client = QmpClient::connect(&sock).unwrap();
-        let err = client.execute("nope", None).unwrap_err().to_string();
+        let err = client
+            .execute(QmpCommand::QueryStatus, None)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("failed") || err.contains("nope"), "{err}");
         drop(client);
         handle.join().unwrap();

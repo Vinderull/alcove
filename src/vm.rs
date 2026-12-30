@@ -349,6 +349,144 @@ pub fn run(profile: &ResolvedProfile) -> Result<()> {
     }
 }
 
+/// A foreground template-build VM. It runs QEMU/passt directly because
+/// Landlock confinement is irreversible for the calling CLI process; the
+/// build VM is trusted provisioning code and QEMU retains its own sandbox.
+pub struct TemplateVm {
+    qemu: Child,
+    _passt: ChildGuard,
+    qmp_sock: std::path::PathBuf,
+}
+
+impl TemplateVm {
+    /// Ask the guest to power off and wait for QEMU to exit.
+    pub fn powerdown(&mut self) -> Result<()> {
+        let mut qmp = crate::qmp::QmpClient::connect(&self.qmp_sock)
+            .context("connecting to template VM QMP socket")?;
+        qmp.system_powerdown()
+            .context("requesting template VM powerdown")?;
+
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.qemu.try_wait().context("waiting for QEMU")? {
+                if status.success() {
+                    return Ok(());
+                }
+                bail!("template QEMU exited with status {status}");
+            }
+            if start.elapsed() >= Duration::from_secs(60) {
+                let _ = self.qemu.kill();
+                let _ = self.qemu.wait();
+                bail!("timed out waiting for template VM to power down");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for TemplateVm {
+    fn drop(&mut self) {
+        if matches!(self.qemu.try_wait(), Ok(None)) {
+            let _ = self.qemu.kill();
+            let _ = self.qemu.wait();
+        }
+    }
+}
+
+/// Start a temporary VM used to build a local template. The caller is
+/// responsible for waiting for SSH, requesting powerdown, and collecting the
+/// resulting disk.
+pub fn start_template_vm(profile: &ResolvedProfile) -> Result<TemplateVm> {
+    cleanup_runtime_files(profile)?;
+
+    let passt_sock = passt_socket_path(profile);
+    let mut passt_command = Command::new(&profile.passt_binary);
+    passt_command
+        .arg("--foreground")
+        .arg("--socket")
+        .arg(&passt_sock)
+        .arg("--map-host-loopback=none")
+        .arg("--tcp-ports=none")
+        .arg("--udp-ports=none")
+        .arg("--dns")
+        .arg("10.0.2.3")
+        .arg("--dns-forward")
+        .arg("10.0.2.3");
+    if let Some(nameserver) = host_nameserver() {
+        passt_command.arg("--dns-host").arg(nameserver);
+    }
+    let mut passt = passt_command
+        .stdin(Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawning {}", profile.passt_binary))?;
+    if let Err(err) = wait_for_socket(&passt_sock, Duration::from_secs(10), &mut passt, "passt") {
+        let _ = passt.kill();
+        let _ = passt.wait();
+        return Err(err);
+    }
+    let passt_pid = passt.id().to_string();
+    let passt_guard = ChildGuard::new(passt, "passt");
+    let _ = fs::write(profile.runtime_dir.join("passt.pid"), passt_pid);
+
+    let _ = create_private_log(&profile.console_log_path)?;
+    tracing::info!(
+        "starting template build VM for profile '{}' ({} vCPU, {} MiB)",
+        profile.name,
+        profile.cpus,
+        profile.ram_mb
+    );
+    let qemu = Command::new(&profile.qemu_binary)
+        .args(qemu_args(profile))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawning {}", profile.qemu_binary))?;
+
+    Ok(TemplateVm {
+        qemu,
+        _passt: passt_guard,
+        qmp_sock: profile.qmp_sock_path.clone(),
+    })
+}
+
+/// Terminate QEMU/passt processes orphaned by an interrupted template build.
+/// A PID is only signalled when its command line references the given runtime
+/// directory, so PID reuse cannot hit unrelated processes.
+pub fn reap_stale_build_processes(runtime_dir: &Path) -> Result<()> {
+    for pid_file in [runtime_dir.join("qemu.pid"), runtime_dir.join("passt.pid")] {
+        let Ok(text) = fs::read_to_string(&pid_file) else {
+            continue;
+        };
+        let Ok(pid) = text.trim().parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        let proc_dir = format!("/proc/{pid}");
+        let Ok(cmdline) = fs::read_to_string(format!("{proc_dir}/cmdline")) else {
+            continue;
+        };
+        if !cmdline.contains(&runtime_dir.display().to_string()) {
+            continue;
+        }
+        let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+            continue;
+        };
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Path::new(&proc_dir).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if Path::new(&proc_dir).exists() {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        let _ = fs::remove_file(&pid_file);
+    }
+    Ok(())
+}
+
 fn passt_socket_path(profile: &ResolvedProfile) -> std::path::PathBuf {
     profile.runtime_dir.join("passt.socket")
 }

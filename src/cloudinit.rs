@@ -4,6 +4,7 @@
 //! paths.
 
 use crate::config::{ResolvedProfile, WorkspaceMode};
+use crate::image;
 use crate::provision;
 use crate::state::write_atomic;
 use anyhow::{Context, Result, bail};
@@ -15,6 +16,56 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Render cloud-init user-data for a profile.
 pub fn render_user_data(profile: &ResolvedProfile) -> Result<String> {
+    // The partial (template-applied) script is only correct when this disk
+    // actually inherits the template; base-backed disks must run the full
+    // provisioning script.
+    let templated = profile.template_path.is_file()
+        && profile.disk_path.is_file()
+        && image::backing_file(&profile.disk_path, &profile.qemu_img_binary)?
+            .is_some_and(|backing| backing == profile.template_path);
+    let provision_script = if templated {
+        provision::render_template_applied_script(profile)?
+    } else {
+        provision::render_provision_script(profile)?
+    };
+    render_user_data_with_script(profile, &provision_script)
+}
+
+/// Render cloud-init user-data for a template build VM. No user or SSH key is
+/// materialized; the template is configured entirely by the root script.
+pub fn render_template_build_user_data(profile: &ResolvedProfile) -> Result<String> {
+    let provision_script = provision::render_template_script(profile)?;
+    let provision_script_yaml =
+        serde_json::to_string(&provision_script).context("encoding cloud-init provision script")?;
+    Ok(format!(
+        r#"#cloud-config
+hostname: {hostname}
+manage_etc_hosts: true
+ssh_pwauth: false
+ssh_deletekeys: false
+disable_root: true
+growpart:
+  mode: auto
+  devices: ['/']
+resize_rootfs: true
+package_update: false
+write_files:
+  - path: /usr/local/sbin/alcove-provision.sh
+    owner: root:root
+    permissions: '0755'
+    content: {provision_script_yaml}
+runcmd:
+  - [bash, /usr/local/sbin/alcove-provision.sh]
+"#,
+        hostname = profile.name,
+        provision_script_yaml = provision_script_yaml,
+    ))
+}
+
+fn render_user_data_with_script(
+    profile: &ResolvedProfile,
+    provision_script: &str,
+) -> Result<String> {
     let public_key = fs::read_to_string(&profile.ssh_key.public_key).with_context(|| {
         format!(
             "reading SSH public key {}",
@@ -64,9 +115,8 @@ pub fn render_user_data(profile: &ResolvedProfile) -> Result<String> {
         String::new()
     };
 
-    let provision_script = provision::render_provision_script(profile)?;
     let provision_script_yaml =
-        serde_json::to_string(&provision_script).context("encoding cloud-init provision script")?;
+        serde_json::to_string(provision_script).context("encoding cloud-init provision script")?;
 
     Ok(format!(
         r#"#cloud-config
@@ -154,12 +204,26 @@ pub fn bump_revision(profile: &ResolvedProfile) -> Result<()> {
 
 /// Ensure user-data, meta-data, and the NoCloud seed ISO exist.
 pub fn ensure_seed(profile: &ResolvedProfile) -> Result<()> {
+    let user_data = render_user_data(profile)?;
+    let revision = read_revision(profile)?;
+    write_user_data_and_iso(profile, &user_data, &revision)
+}
+
+/// Ensure a seed ISO for a template-build VM.
+pub fn ensure_template_seed(profile: &ResolvedProfile) -> Result<()> {
+    let user_data = render_template_build_user_data(profile)?;
+    write_user_data_and_iso(profile, &user_data, "template-build")
+}
+
+fn write_user_data_and_iso(
+    profile: &ResolvedProfile,
+    user_data: &str,
+    revision: &str,
+) -> Result<()> {
     fs::create_dir_all(&profile.state_dir)
         .with_context(|| format!("creating {}", profile.state_dir.display()))?;
 
-    let user_data = render_user_data(profile)?;
-    let revision = read_revision(profile)?;
-    let meta_data = render_meta_data(profile, &user_data, &revision);
+    let meta_data = render_meta_data(profile, user_data, revision);
     write_if_changed(&profile.user_data_path, user_data.as_bytes(), 0o600)?;
     write_if_changed(&profile.meta_data_path, meta_data.as_bytes(), 0o600)?;
 

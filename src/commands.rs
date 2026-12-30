@@ -8,6 +8,7 @@ use crate::qmp::QmpClient;
 use crate::ssh;
 use crate::state::StateLock;
 use crate::systemd;
+use crate::template;
 use crate::vm;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -50,6 +51,8 @@ pub fn run() -> Result<()> {
         Command::Logs { follow } => cmd_logs(&resolved, *follow),
         Command::Console { follow } => cmd_console(&resolved, *follow),
         Command::Provision | Command::Update => cmd_provision(&resolved, &paths),
+        Command::TemplateBuild => template::build(&resolved, &paths),
+        Command::TemplateRemove => template::remove(&paths, &config),
         Command::Enable => cmd_enable(&resolved, &paths),
         Command::Disable => cmd_disable(&resolved, &paths),
         Command::Destroy { yes } => cmd_destroy(&resolved, &paths, *yes),

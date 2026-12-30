@@ -61,6 +61,10 @@ impl Paths {
     pub fn images_dir(&self) -> PathBuf {
         self.data_dir.join("images")
     }
+
+    pub fn templates_dir(&self) -> PathBuf {
+        self.images_dir().join("templates")
+    }
 }
 
 fn xdg_dir(home: &Path, var: &str, fallback: &str) -> PathBuf {

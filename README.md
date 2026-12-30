@@ -205,6 +205,8 @@ alcove console            # show serial console tail
 alcove restart
 alcove provision          # restart VM, rerun cloud-init, upgrade Fedora packages
 alcove update             # alias for provision
+alcove template-build     # build a sealed local provisioning template
+alcove template-remove    # remove local templates when unused
 alcove ssh-config         # print Host block for ~/.ssh/config
 alcove enable             # enable the systemd user unit at login
 alcove disable
@@ -249,6 +251,12 @@ ssh omp-vm
   package upgrades as root through cloud-init; Fedora's native
   `dnf5-automatic.timer` also applies security updates daily with
   `reboot = when-needed`. The guest user has no `sudo`.
+  A profile can optionally be bootstrapped from a local template created by
+  `alcove template-build`; templates are stored under
+  `$XDG_DATA_HOME/alcove/images/templates/` and are shared by profiles whose
+  base image and devcontainer version match. They contain the base packages
+  and static hardening but not profile-specific users, harnesses, or
+  environment forwarding.
 - **Workspace:** in shared mode, the host workspace directory is shared over
   virtiofs at the configured guest workspace path; host files outside the
   configured workspace are not mounted into the guest. `workspace_readonly =
@@ -413,6 +421,19 @@ installed, booting it. Legacy `omp_version` / `hax_version` profile keys are acc
 `harness_version`. The architecture separates the VM/runtime lifecycle from
 harness recipes so additional agent harnesses can be added without changing
 QEMU, seed, QMP, SSH, or systemd management.
+
+`alcove template-build` is optional and explicit. It boots a temporary VM from
+the configured base image, installs the shared package/tooling layer, removes
+default cloud-image users, seals cloud-init state, and leaves a local template
+image keyed by the base image digest and devcontainer version. Templates are
+built at a 40 GiB minimum; larger profile disks use larger overlays and smaller
+profiles fall back to the base image. New profile disks that match use the
+template as their qcow2 backing file, so first boot skips the dnf and npm
+installation work while still running the normal cloud-init profile setup.
+Existing disks are not migrated. The template-build VM is trusted provisioning
+code, so its QEMU/passt processes do not receive the normal host Landlock
+ruleset; `alcove template-remove` removes local templates only when no existing
+profile disk is backed by them; destroy the VM first if necessary.
 
 Example hax profile:
 

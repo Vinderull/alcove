@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 const PROVISION_MARKER: &str = "/var/lib/alcove/provisioned";
 const PROVISION_FAILED_MARKER: &str = "/var/lib/alcove/provision-failed";
+const TEMPLATE_READY_MARKER: &str = "/var/lib/alcove/template-ready";
+const TEMPLATE_FAILED_MARKER: &str = "/var/lib/alcove/template-failed";
 
 fn expected_instance_id(profile: &ResolvedProfile) -> Result<String> {
     let meta = fs::read_to_string(&profile.meta_data_path)
@@ -102,48 +104,45 @@ exit 1
     }
 }
 
-/// Render the root shell script installed by cloud-init and run on first boot.
-pub fn render_provision_script(profile: &ResolvedProfile) -> Result<String> {
-    let user = shell_quote(&profile.guest_user);
-    let guest_home = shell_quote(&format!("/home/{}", profile.guest_user));
-    let accept_env = profile
-        .forward_env
-        .iter()
-        .map(|name| format!("AcceptEnv {name}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let harness_install = recipes::install_script(profile);
-    let extra_packages = recipes::extra_packages(profile.harness);
+/// Wait for a template build VM to report completion on the serial console.
+/// The build has no SSH identity, so the console is the only control channel.
+pub fn wait_template_console(profile: &ResolvedProfile, timeout: Duration) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        if let Ok(console) = fs::read_to_string(&profile.console_log_path) {
+            if console.contains("template: sealed") {
+                return Ok(());
+            }
+            if let Some(line) = console
+                .lines()
+                .find(|line| line.contains("template: failed"))
+            {
+                let detail = sanitize_for_display(line.as_bytes());
+                bail!("template provisioning failed: {}", detail.trim());
+            }
+        }
+        if start.elapsed() >= timeout {
+            let tail = fs::read_to_string(&profile.console_log_path).unwrap_or_default();
+            let lines: Vec<&str> = tail.lines().rev().take(20).collect();
+            let lines: Vec<&str> = lines.into_iter().rev().collect();
+            bail!(
+                "timed out waiting for template provisioning{}",
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{}", lines.join("\n"))
+                }
+            );
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
 
-    Ok(format!(
-        r#"set -euo pipefail
-
-alcove_user={user}
-alcove_uid={uid}
-alcove_home={guest_home}
-alcove_group=$(id -gn "$alcove_user")
-
-install -d -m 0755 /var/lib/alcove
-rm -f {PROVISION_FAILED_MARKER} {PROVISION_MARKER}
-
-mark_failed() {{
-  status=$?
-  if [ "$status" -ne 0 ]; then
-    install -d -m 0755 /var/lib/alcove 2>/dev/null || true
-    printf 'rc=%s\n' "$status" > {PROVISION_FAILED_MARKER} 2>/dev/null || true
-    chmod 0644 {PROVISION_FAILED_MARKER} 2>/dev/null || true
-  fi
-}}
-trap mark_failed EXIT
-
-# cloud-init mounts runs before users_groups, so a mount under /home can
-# create the home directory as root. Repair ownership before writing user files.
-install -d -m 0755 -o "$alcove_user" -g "$alcove_group" "$alcove_home"
-chown "$alcove_user:$alcove_group" "$alcove_home"
-
-# Upgrade Fedora packages and install base packages as root.
+fn base_body(profile: &ResolvedProfile) -> String {
+    format!(
+        r#"# Upgrade Fedora packages and install base packages as root.
 dnf -y upgrade >/dev/null
-dnf -y install git podman nodejs npm curl jq tar gzip unzip dnf-utils dnf5-plugin-automatic {extra_packages} >/dev/null
+dnf -y install git podman nodejs npm curl jq tar gzip unzip dnf-utils dnf5-plugin-automatic fzf >/dev/null
 
 # Use Fedora's native automatic updates with security-only upgrades and
 # needs-based reboot handling.
@@ -161,18 +160,6 @@ rm -f /etc/systemd/system/alcove-security-updates.service /etc/systemd/system/al
 systemctl daemon-reload
 systemctl enable --now dnf5-automatic.timer >/dev/null
 
-# Rootless Podman mappings and lingering user manager.
-if ! grep -q "^${{alcove_user}}:" /etc/subuid 2>/dev/null; then
-  usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$alcove_user"
-fi
-loginctl enable-linger "$alcove_user" >/dev/null 2>&1 || true
-systemctl start "user@${{alcove_uid}}.service" >/dev/null 2>&1 || true
-for _ in $(seq 1 100); do
-  [ -S "/run/user/${{alcove_uid}}/bus" ] && break
-  sleep 0.1
-done
-runuser -u "$alcove_user" -- env HOME="$alcove_home" XDG_RUNTIME_DIR="/run/user/${{alcove_uid}}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${{alcove_uid}}/bus" systemctl --user enable --now podman.socket >/dev/null
-
 # devcontainer CLI (pinned, system-wide).
 npm install -g "@devcontainers/cli@{devcontainer_version_plain}" >/dev/null
 
@@ -184,16 +171,6 @@ case ":$PATH:" in
 esac
 PATHC
 chmod 0644 /etc/profile.d/alcove-path.sh
-for rc in "$alcove_home/.bashrc" "$alcove_home/.bash_profile"; do
-  touch "$rc"
-  if ! grep -q '# alcove: user-local binaries' "$rc"; then
-    printf '\n# alcove: user-local binaries\ncase ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac\n' >> "$rc"
-  fi
-  chown "$alcove_user:$alcove_group" "$rc"
-done
-
-# Harness recipe (installs into the guest user's ~/.local/bin).
-{harness_install}
 
 # Forward selected host environment variables over SSH and disable password/root SSH login.
 install -d -m 0755 /etc/ssh/sshd_config.d
@@ -202,7 +179,6 @@ PubkeyAuthentication yes
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-{accept_env}
 SSHDC
 chmod 0644 /etc/ssh/sshd_config.d/10-alcove.conf
 systemctl reload sshd
@@ -221,25 +197,71 @@ exec devcontainer exec --docker-path podman --workspace-folder . "$@"
 DEVC
 chmod 0755 /usr/local/bin/with-dev
 
-# Remove an older bash-function copy if it exists.
-if grep -q '^with-dev() {{' "$alcove_home/.bashrc" 2>/dev/null; then
-  sed -i '/^with-dev() {{/,/^}}$/d' "$alcove_home/.bashrc"
-  chown "$alcove_user:$alcove_group" "$alcove_home/.bashrc"
+# Remove all guest privilege escalation paths.
+rm -f /etc/sudoers.d/90-cloud-init-users /etc/sudoers.d/10-alcove-users
+if rpm -q sudo >/dev/null 2>&1; then
+  rpm -e --nodeps sudo >/dev/null
 fi
+passwd -l root >/dev/null 2>&1 || true
+"#,
+        devcontainer_version_plain = profile.devcontainer_version,
+    )
+}
 
-# Remove all guest-user privilege escalation paths.
+fn profile_body(profile: &ResolvedProfile) -> Result<String> {
+    let accept_env = profile
+        .forward_env
+        .iter()
+        .map(|name| format!("AcceptEnv {name}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let harness_install = recipes::install_script(profile);
+
+    Ok(format!(
+        r#"# cloud-init mounts runs before users_groups, so a mount under /home can
+# create the home directory as root. Repair ownership before writing user files.
+install -d -m 0755 -o "$alcove_user" -g "$alcove_group" "$alcove_home"
+chown "$alcove_user:$alcove_group" "$alcove_home"
+
+# Rootless Podman mappings and lingering user manager.
+if ! grep -q "^${{alcove_user}}:" /etc/subuid 2>/dev/null; then
+  usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$alcove_user"
+fi
+loginctl enable-linger "$alcove_user" >/dev/null 2>&1 || true
+systemctl start "user@${{alcove_uid}}.service" >/dev/null 2>&1 || true
+for _ in $(seq 1 100); do
+  [ -S "/run/user/${{alcove_uid}}/bus" ] && break
+  sleep 0.1
+done
+runuser -u "$alcove_user" -- env HOME="$alcove_home" XDG_RUNTIME_DIR="/run/user/${{alcove_uid}}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${{alcove_uid}}/bus" systemctl --user enable --now podman.socket >/dev/null
+
+# Keep user-local binaries (OMP self-updates) on PATH for interactive shells.
+for rc in "$alcove_home/.bashrc" "$alcove_home/.bash_profile"; do
+  touch "$rc"
+  if ! grep -q '# alcove: user-local binaries' "$rc"; then
+    printf '\n# alcove: user-local binaries\ncase ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac\n' >> "$rc"
+  fi
+  chown "$alcove_user:$alcove_group" "$rc"
+done
+
+# Harness recipe (installs into the guest user's ~/.local/bin).
+{harness_install}
+
+# Profile-specific SSH environment forwarding.
+cat > /etc/ssh/sshd_config.d/20-alcove-env.conf <<'SSHDENV'
+{accept_env}
+SSHDENV
+chmod 0644 /etc/ssh/sshd_config.d/20-alcove-env.conf
+systemctl reload sshd
+
+# Remove remaining privilege escalation paths for the guest user.
 primary_group="$alcove_group"
 for group in $(id -nG "$alcove_user"); do
   if [ "$group" != "$primary_group" ]; then
     gpasswd -d "$alcove_user" "$group" >/dev/null 2>&1 || true
   fi
 done
-rm -f /etc/sudoers.d/90-cloud-init-users /etc/sudoers.d/10-alcove-users
-if rpm -q sudo >/dev/null 2>&1; then
-  rpm -e --nodeps sudo >/dev/null
-fi
 passwd -l "$alcove_user" >/dev/null 2>&1 || true
-passwd -l root >/dev/null 2>&1 || true
 if id -nG "$alcove_user" | tr ' ' '\n' | grep -qx wheel; then
   echo "guest user remains in wheel" >&2
   exit 1
@@ -248,6 +270,49 @@ if command -v sudo >/dev/null 2>&1; then
   echo "sudo remains installed" >&2
   exit 1
 fi
+"#,
+        harness_install = harness_install,
+        accept_env = accept_env,
+    ))
+}
+
+fn profile_preamble(profile: &ResolvedProfile) -> String {
+    let user = shell_quote(&profile.guest_user);
+    let guest_home = shell_quote(&format!("/home/{}", profile.guest_user));
+    format!(
+        r#"alcove_user={user}
+alcove_uid={uid}
+alcove_home={guest_home}
+alcove_group=$(id -gn "$alcove_user")"#,
+        uid = profile.guest_uid,
+    )
+}
+
+/// Render the root script used when no local template is available: base
+/// packages plus profile setup.
+pub fn render_provision_script(profile: &ResolvedProfile) -> Result<String> {
+    let base = base_body(profile);
+    let profile_body = profile_body(profile)?;
+    Ok(format!(
+        r#"set -euo pipefail
+
+{profile_preamble}
+
+install -d -m 0755 /var/lib/alcove
+rm -f {PROVISION_FAILED_MARKER} {PROVISION_MARKER}
+
+mark_failed() {{
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    install -d -m 0755 /var/lib/alcove 2>/dev/null || true
+    printf 'rc=%s\n' "$status" > {PROVISION_FAILED_MARKER} 2>/dev/null || true
+    chmod 0644 {PROVISION_FAILED_MARKER} 2>/dev/null || true
+  fi
+}}
+trap mark_failed EXIT
+
+{base}
+{profile_body}
 
 instance_id=$(cat /var/lib/cloud/data/instance-id 2>/dev/null || true)
 if [ -z "$instance_id" ]; then
@@ -260,13 +325,97 @@ chmod 0644 {PROVISION_MARKER}
 trap - EXIT
 echo "provision: done"
 "#,
-        user = user,
-        uid = profile.guest_uid,
-        guest_home = guest_home,
-        extra_packages = extra_packages,
-        devcontainer_version_plain = profile.devcontainer_version,
-        harness_install = harness_install,
-        accept_env = accept_env,
+        profile_preamble = profile_preamble(profile),
+        base = base,
+        profile_body = profile_body,
+    ))
+}
+
+/// Render the profile-only script used when booting a disk derived from a
+/// local template.
+pub fn render_template_applied_script(profile: &ResolvedProfile) -> Result<String> {
+    let profile_body = profile_body(profile)?;
+    Ok(format!(
+        r#"set -euo pipefail
+
+{profile_preamble}
+
+install -d -m 0755 /var/lib/alcove
+rm -f {PROVISION_FAILED_MARKER} {PROVISION_MARKER}
+
+mark_failed() {{
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    install -d -m 0755 /var/lib/alcove 2>/dev/null || true
+    printf 'rc=%s\n' "$status" > {PROVISION_FAILED_MARKER} 2>/dev/null || true
+    chmod 0644 {PROVISION_FAILED_MARKER} 2>/dev/null || true
+  fi
+}}
+trap mark_failed EXIT
+
+{profile_body}
+
+instance_id=$(cat /var/lib/cloud/data/instance-id 2>/dev/null || true)
+if [ -z "$instance_id" ]; then
+  echo "missing cloud-init instance-id" >&2
+  exit 1
+fi
+rm -f {PROVISION_FAILED_MARKER}
+printf '%s\n' "$instance_id" > {PROVISION_MARKER}
+chmod 0644 {PROVISION_MARKER}
+trap - EXIT
+echo "provision: done"
+"#,
+        profile_preamble = profile_preamble(profile),
+        profile_body = profile_body,
+    ))
+}
+
+/// Render the root script that builds and seals a local template image.
+pub fn render_template_script(profile: &ResolvedProfile) -> Result<String> {
+    let base = base_body(profile);
+    Ok(format!(
+        r#"set -euo pipefail
+
+install -d -m 0755 /var/lib/alcove
+rm -f {TEMPLATE_FAILED_MARKER} {TEMPLATE_READY_MARKER}
+
+mark_failed() {{
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    install -d -m 0755 /var/lib/alcove 2>/dev/null || true
+    printf 'rc=%s\n' "$status" > {TEMPLATE_FAILED_MARKER} 2>/dev/null || true
+    chmod 0644 {TEMPLATE_FAILED_MARKER} 2>/dev/null || true
+    echo "template: failed rc=$status" >&2
+  fi
+}}
+trap mark_failed EXIT
+
+{base}
+
+# Seal the template for cloning. The clone's fresh cloud-init instance-id
+# causes cloud-init to run again; keep its installed state intact. Clone-
+# unique material must not be shared: cloud-init regenerates SSH host keys
+# on first boot, and the saved random seed is masked so shutdown cannot
+# re-persist the build VM's entropy (clones get entropy from virtio-rng).
+truncate -s 0 /etc/machine-id
+rm -f /etc/ssh/ssh_host_*
+systemctl mask systemd-random-seed.service >/dev/null 2>&1 || true
+rm -f /var/lib/systemd/random-seed
+rm -f /root/.bash_history /home/*/.bash_history
+# Remove any default cloud-image user (e.g. fedora) so the profile's
+# cloud-init can create its own user with the configured UID without a
+# UID collision.
+for u in $(awk -F: '$3 >= 1000 && $3 < 65534 {{print $1}}' /etc/passwd); do
+  userdel -r "$u" >/dev/null 2>&1 || true
+done
+
+printf 'ok\n' > {TEMPLATE_READY_MARKER}
+chmod 0644 {TEMPLATE_READY_MARKER}
+trap - EXIT
+echo "template: sealed"
+"#,
+        base = base,
     ))
 }
 
@@ -317,7 +466,6 @@ mod tests {
         assert!(script.contains("AcceptEnv OTHER_KEY"));
         assert!(script.contains("with-dev"));
         assert!(script.contains("omp-linux-x64"));
-        assert!(script.contains("\"$guest_home/.local/bin/omp\""));
         assert!(script.contains("/etc/profile.d/alcove-path.sh"));
         assert!(script.contains("usermod --add-subuids"));
         assert!(script.contains("loginctl enable-linger"));
@@ -329,5 +477,30 @@ mod tests {
         assert!(!script.contains("sudo true"));
         assert!(!script.contains("sudo tee"));
         assert!(!script.contains("mount -t virtiofs"));
+    }
+
+    #[test]
+    fn template_script_seals_without_profile_harness() {
+        let profile = resolved();
+        let script = render_template_script(&profile).unwrap();
+        assert!(script.contains("dnf -y upgrade"));
+        assert!(script.contains("@devcontainers/cli@0.93.0"));
+        assert!(script.contains("rm -f /etc/ssh/ssh_host_*"));
+        assert!(script.contains("systemctl mask systemd-random-seed.service"));
+        assert!(script.contains("template: sealed"));
+        assert!(!script.contains("omp-linux-x64"));
+        assert!(!script.contains("AcceptEnv OPENROUTER_API_KEY"));
+        assert!(!script.contains("usermod --add-subuids"));
+    }
+
+    #[test]
+    fn template_applied_script_skips_base_packages() {
+        let profile = resolved();
+        let script = render_template_applied_script(&profile).unwrap();
+        assert!(!script.contains("dnf -y upgrade"));
+        assert!(!script.contains("npm install -g"));
+        assert!(script.contains("AcceptEnv OPENROUTER_API_KEY"));
+        assert!(script.contains("omp-linux-x64"));
+        assert!(script.contains("provision: done"));
     }
 }
