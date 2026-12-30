@@ -1,10 +1,10 @@
 use crate::config::ResolvedProfile;
-use crate::state::{sibling_temp_path, write_atomic};
+use crate::state::{sibling_temp_path, sync_parent_dir, write_atomic};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
@@ -22,6 +22,14 @@ pub fn ensure_base_image(profile: &ResolvedProfile) -> Result<()> {
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let tmp_path = sibling_temp_path(path)?;
     let result = (|| -> Result<()> {
+        // Pre-create the download target with its final private mode so curl
+        // never creates it briefly world-readable.
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .with_context(|| format!("creating {}", tmp_path.display()))?;
         let output = Command::new("curl")
             .args([
                 "-q",
@@ -57,6 +65,7 @@ pub fn ensure_base_image(profile: &ResolvedProfile) -> Result<()> {
         verify_sha256(&tmp_path, &profile.base_image_sha256)?;
         fs::rename(&tmp_path, path)
             .with_context(|| format!("moving downloaded image to {}", path.display()))?;
+        sync_parent_dir(path)?;
         Ok(())
     })();
     if result.is_err() {
@@ -95,6 +104,7 @@ pub fn ensure_overlay(profile: &ResolvedProfile) -> Result<()> {
     }
     // Ensure the just-created overlay is private to the user.
     let _ = fs::set_permissions(&profile.disk_path, fs::Permissions::from_mode(0o600));
+    sync_parent_dir(&profile.disk_path)?;
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -86,9 +86,13 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> Result<(
 
     let tmp_path = sibling_temp_path(path)?;
     let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        if let Some(mode) = mode {
+            // Set the mode at creation so the temp file is never briefly wide.
+            options.mode(mode);
+        }
+        let mut file = options
             .open(&tmp_path)
             .with_context(|| format!("creating temporary file {}", tmp_path.display()))?;
         file.write_all(contents)
@@ -96,17 +100,42 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> Result<(
         file.sync_all()
             .with_context(|| format!("syncing {}", path.display()))?;
         if let Some(mode) = mode {
+            // Enforce the exact mode even when umask masked owner bits.
             file.set_permissions(fs::Permissions::from_mode(mode))
                 .with_context(|| format!("setting mode on {}", path.display()))?;
         }
         drop(file);
         fs::rename(&tmp_path, path).with_context(|| format!("persisting {}", path.display()))?;
+        sync_parent_dir(path)?;
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
     result
+}
+
+/// Fsync the directory containing `path` so a rename or new entry is durable
+/// across crashes. Filesystems without directory fsync support are tolerated;
+/// other errors propagate.
+pub(crate) fn sync_parent_dir(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("path has no parent: {}", path.display()))?;
+    let dir = File::open(parent)
+        .with_context(|| format!("opening directory {} for sync", parent.display()))?;
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err).with_context(|| format!("syncing directory {}", parent.display())),
+    }
 }
 
 #[cfg(test)]

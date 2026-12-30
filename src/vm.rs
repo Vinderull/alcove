@@ -4,7 +4,7 @@ use crate::image::{ensure_base_image, ensure_overlay};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -89,7 +89,14 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
+    // Create with 0700 already applied so a new directory is never briefly
+    // world-readable; recursive creation applies the mode to missing parents.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    // Tighten pre-existing directories that may have been created wider.
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .with_context(|| format!("setting mode on {}", path.display()))?;
     Ok(())
@@ -494,5 +501,23 @@ mod tests {
         fs::write(&fake, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
         require_binary(&fake.display().to_string()).unwrap();
+    }
+
+    #[test]
+    fn ensure_private_dir_creates_and_tightens_to_0700() {
+        let dir = TempDir::new().unwrap();
+        let fresh = dir.path().join("new-parent/leaf");
+        ensure_private_dir(&fresh).unwrap();
+        for path in [&dir.path().join("new-parent"), &fresh] {
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", path.display());
+        }
+
+        let existing = dir.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&existing).unwrap();
+        let mode = fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }
